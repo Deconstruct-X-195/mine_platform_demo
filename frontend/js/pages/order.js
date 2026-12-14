@@ -155,9 +155,12 @@
     page.appendChild(UI.h('div', { class: 'card' }, lineBar, collectBox, xsBox));
     lineTabs(lineBar, collectBox, xsBox, user);
 
+    let loadSeq = 0;   // P2-4：竞态守卫（同 demand.js）——翻页/连续操作时旧响应不得覆盖新视图
     async function load() {
+      const seq = ++loadSeq;
       const d = await API.get('/orders' + API.qs({ page: pageNo, size: SIZE }));
       const spotMap = await UI.spotPrices();   // 报价模式单价：品种→港口现货价
+      if (seq !== loadSeq) return;             // 已有更新的请求，丢弃过期响应
       pageRows = d.list || [];
       pageRows.forEach((r) => rowCache.set(r.id, r));
       listBox.innerHTML = '';

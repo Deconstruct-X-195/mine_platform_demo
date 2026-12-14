@@ -24,12 +24,14 @@
     const roles = (user && user.roles) || [];
     if (roles.indexOf('SUPPLIER') >= 0) return supplierOverview(page);
     const d = await API.get('/buyer/overview');
+    const kpi = d.kpi || {};                       // P3-14：后端缺字段/接口异常时空值兜底，防整页渲染失败
+    const flow = Array.isArray(d.flow) ? d.flow : [];
 
     /* 1. KPI 面板 */
     const kpis = [
-      ['订单总数', d.kpi.orderTotal, '单', '#/order'],
-      ['待询价', d.kpi.pendingInquiry, '条', '#/demand'],
-      ['运输中', d.kpi.inTransit, '单', '#/logistics'],
+      ['订单总数', kpi.orderTotal, '单', '#/order'],
+      ['待询价', kpi.pendingInquiry, '条', '#/demand'],
+      ['运输中', kpi.inTransit, '单', '#/logistics'],
     ];
     page.appendChild(UI.h('div', { class: 'card stat-strip' },
       kpis.map(([label, val, unit, hash]) => UI.h('a', { class: 'stat-strip-item ov-kpi', href: hash },
@@ -42,7 +44,7 @@
         UI.h('button', { class: 'sm primary', style: 'margin-left:auto', onclick: () => { location.hash = '#/mall'; } }, '去采购'),
         UI.h('button', { class: 'sm primary', style: 'margin-left:8px', onclick: () => { location.hash = '#/demand'; } }, '发布采购需求')),
       UI.h('div', { class: 'flow-steps' },
-        d.flow.map((s, i) => [
+        flow.map((s, i) => [
           i ? UI.h('span', { class: 'flow-arrow' }, '→') : null,
           UI.h('a', {
             class: 'flow-step' + (s.count > 0 ? ' active' : '') + (s.hash ? '' : ' disabled'),
@@ -101,14 +103,14 @@
     return card;
   }
 
-  /* 钢厂端待办：类型标签与跳转菜单 */
+  /* 钢厂端待办：类型标签与跳转菜单（#/bargain 页面已并入询价报价议价页，P2-1 修复死链） */
   const STEEL_TODO_TAG = {
     DEMAND: ['待提交', ' orange'], REVIEW: ['待评审', ' red'],
     BARGAIN: ['议价中', ' blue'], CONFIRM: ['待确认', ' red'],
     ARRIVED: ['待签收', ' blue'],
   };
   const STEEL_TODO_HASH = {
-    DEMAND: '#/demand', REVIEW: '#/bargain', BARGAIN: '#/bargain',
+    DEMAND: '#/demand', REVIEW: '#/inquiry', BARGAIN: '#/inquiry',
     CONFIRM: '#/order',
     ARRIVED: '#/track',
   };
@@ -119,14 +121,15 @@
 
   async function supplierOverview(page) {
     const d = await API.get('/supplier/overview');
+    const kpi = d.kpi || {};                       // P3-14：空值兜底同钢厂端
 
     /* 1. KPI 面板（五卡） */
     const kpis = [
-      ['总订单数', d.kpi.orderTotal, '单', '#/order'],
-      ['总吨数', UI.fmtQty(d.kpi.totalQty), '湿吨', '#/order'],
-      ['待报价单数', d.kpi.pendingQuote, '条', '#/inquiry'],
-      ['运输中单数', d.kpi.inTransit, '单', '#/track'],
-      ['已完成订单', d.kpi.completed, '单', '#/order'],
+      ['总订单数', kpi.orderTotal, '单', '#/order'],
+      ['总吨数', UI.fmtQty(kpi.totalQty), '湿吨', '#/order'],
+      ['待报价单数', kpi.pendingQuote, '条', '#/inquiry'],
+      ['运输中单数', kpi.inTransit, '单', '#/track'],
+      ['已完成订单', kpi.completed, '单', '#/order'],
     ];
     page.appendChild(UI.h('div', { class: 'card stat-strip' },
       kpis.map(([label, val, unit, hash]) => UI.h('a', { class: 'stat-strip-item ov-kpi', href: hash },

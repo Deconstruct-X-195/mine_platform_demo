@@ -142,14 +142,18 @@ def list_todos():
                      'biz_alert': 'ALERT', 'biz_aggregated_order': 'ORDER', 'biz_aggregated_demand': 'DEMAND'}
 
     def hash_of(biz_type):
-        """按业务类型 + 当前角色返回跳转页（合同跳订单页处理签署；结算板块已下线）。"""
+        """按业务类型 + 当前角色返回跳转页。
+
+        本地迭代：合同/结算工作流已移除（订单确认后进入履约阶段，平台仅撮合
+        与订单形成），合同流程并入订单页；历史日志中的合同记录跳订单页处理，
+        结算板块已下线不再产生新待办（原 #/contract、#/settlement、
+        #/contract-admin、#/settlement-stats 随板块下线，避免死链）。
+        """
         if g.ctx.is_plat:
             return {'COMPANY': '#/admin-companies',
                     'WAYBILL': '#/logistics-dispatch', 'ORDER': '#/logistics-dispatch',
                     'INQUIRY': '#/quote-inquiry',
                     'DEMAND': '#/demand-list'}.get(biz_type, '')
-        if 'LOGISTICS_CARRIER' in roles:
-            return '#/waybill'
         if 'SUPPLIER' in roles:
             return {'CONTRACT': '#/order', 'ORDER': '#/order',
                     'INQUIRY': '#/inquiry', 'DEMAND': '#/inquiry'}.get(biz_type, '')
@@ -188,8 +192,9 @@ def list_todos():
         wscope = '' if g.ctx.is_plat else \
             ' AND (w.carrier_id=%s OR EXISTS (SELECT 1 FROM biz_order o WHERE o.id=w.order_id AND (o.buyer_id=%s OR o.supplier_id=%s)))'
         wargs = [] if g.ctx.is_plat else [cid, cid, cid]
-        # 运单（in 子句需要按 doing/applied 拼接）
-        wstat = ("IN ('PENDING_ASSIGN','PENDING_ACCEPT','PENDING_DEPART','IN_TRANSIT','ARRIVED')"
+        # P3-19：运单创建即 PENDING_DEPART（承运商端已下线，logistics.py 创建直入待发运），
+        # PENDING_ASSIGN/PENDING_ACCEPT 状态不可达，doing 统计不再包含
+        wstat = ("IN ('PENDING_DEPART','IN_TRANSIT','ARRIVED')"
                  if doing else "IN ('SIGNED','CANCELLED')")
         for r in qall(g.conn, """
                 SELECT w.id, w.waybill_no AS t, w.created_at FROM biz_waybill w
@@ -228,10 +233,8 @@ def list_todos():
                 SELECT id, company_name AS t, created_at FROM ent_company
                 WHERE audit_status='PENDING' AND is_deleted=0 ORDER BY id DESC LIMIT 20"""):
             add('COMPANY', r['id'], '企业准入待审核：' + r['t'], r['created_at'], '#/admin-companies')
-        for r in qall(g.conn, """
-                SELECT id, waybill_no AS t, created_at FROM biz_waybill
-                WHERE status='PENDING_ASSIGN' AND is_deleted=0 ORDER BY id DESC LIMIT 20"""):
-            add('WAYBILL', r['id'], '运单待指派承运商：' + r['t'], r['created_at'], '#/logistics-dispatch')
+        # P3-19：「运单待指派承运商」监听已移除——运单创建即 PENDING_DEPART，
+        # PENDING_ASSIGN 状态不可达（原查询永不命中）
     elif cid:
         if 'STEEL_BUYER' in roles:
             # 采购计划待提交/重提（需求 DRAFT/WITHDRAWN）
@@ -281,16 +284,8 @@ def list_todos():
                     WHERE inv.supplier_id=%s AND inv.status='INVITED' AND inv.is_deleted=0
                     ORDER BY inv.id DESC LIMIT 20""", (cid,)):
                 add('INQUIRY', r['id'], '询价待报价：' + r['t'], r['created_at'], '#/inquiry')
-        if 'LOGISTICS_CARRIER' in roles:
-            for r in qall(g.conn, """
-                    SELECT id, waybill_no AS t, created_at FROM biz_waybill
-                    WHERE carrier_id=%s AND status='PENDING_ACCEPT' AND is_deleted=0
-                    ORDER BY id DESC LIMIT 20""", (cid,)):
-                add('WAYBILL', r['id'], '运单待接单：' + r['t'], r['created_at'], '#/waybill')
-            for r in qall(g.conn, """
-                    SELECT id, waybill_no AS t, created_at FROM biz_waybill
-                    WHERE carrier_id=%s AND status='PENDING_DEPART' AND is_deleted=0
-                    ORDER BY id DESC LIMIT 20""", (cid,)):
-                add('WAYBILL', r['id'], '运单待发运：' + r['t'], r['created_at'], '#/waybill')
+        # P3-19：承运商待办监听已移除——承运商端已下线（登录禁用），且
+        # PENDING_ACCEPT 状态不可达、#/waybill 为死链；合同/结算待办随
+        # 合同/结算工作流下线一并移除
     tasks.sort(key=lambda x: str(x['createdAt'] or ''), reverse=True)
     return ok({'list': tasks, 'total': len(tasks)})
