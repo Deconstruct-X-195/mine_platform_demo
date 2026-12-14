@@ -120,5 +120,8 @@ def create_app():
         from . import jobs
         t = threading.Thread(target=jobs.run_loop, daemon=True, name='mine-jobs')
         t.start()
+        # 集销认购超时 sweep（60s 节拍，MINE_XSALE_SWEEP_INTERVAL 可配）：30min 双向确认时限
+        ts = threading.Thread(target=jobs.run_xsale_sweep_loop, daemon=True, name='mine-xsale-sweep')
+        ts.start()
 
     return app

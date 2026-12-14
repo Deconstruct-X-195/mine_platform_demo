@@ -112,6 +112,12 @@ class Client:
             'PUT %s -> %s %s' % (path, r.status_code, b)
         return b.get('data')
 
+    def delete(self, path, body=None, expect=0, **kw):
+        r, b = self._req('DELETE', path, json=body or {}, **kw)
+        assert r.status_code == 200 and b.get('code') == expect, \
+            'DELETE %s -> %s %s' % (path, r.status_code, b)
+        return b.get('data')
+
     def try_code(self, method, path, body=None):
         """期望业务失败：返回 (http, code, message)。"""
         r, b = self._req(method, path, json=body or {})

@@ -60,6 +60,7 @@
     get: (p, opts) => request('GET', p, undefined, opts),
     post: (p, b, opts) => request('POST', p, b, opts),
     put: (p, b, opts) => request('PUT', p, b, opts),
+    patch: (p, b, opts) => request('PATCH', p, b, opts),
     del: (p, opts) => request('DELETE', p, undefined, opts),
     upload(file, path) {
       const fd = new FormData();

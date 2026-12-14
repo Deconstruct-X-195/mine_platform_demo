@@ -186,6 +186,28 @@ def me():
     return ok(_user_view(ctx.user, ctx.company, ctx.roles))
 
 
+@bp.post('/auth/password')
+@auth_required
+def change_password():
+    """自助修改密码（R8 账号安全）：验证原密码防会话劫持改密；
+    新密码强度校验；改密即撤销本人全部存量 token（pv 版本变更），返回新 token 无缝换发。"""
+    p = get_params()
+    require_fields(p, 'oldPassword', 'newPassword')
+    if not verify_password(p['oldPassword'], g.ctx.user['password_hash']):
+        raise ApiError(40001, '原密码不正确')
+    validate_password(p['newPassword'])
+    if p['newPassword'] == p['oldPassword']:
+        raise ApiError(40001, '新密码不能与原密码相同')
+    execute(g.conn, "UPDATE sys_user SET password_hash=%s, password_changed_at=now() WHERE id=%s",
+            (hash_password(p['newPassword']), g.ctx.user['id']))
+    row = q1(g.conn, "SELECT password_changed_at FROM sys_user WHERE id=%s", (g.ctx.user['id'],))
+    fresh = dict(g.ctx.user)
+    fresh['password_changed_at'] = row['password_changed_at']
+    token = issue_token(fresh, g.ctx.company, g.ctx.roles)
+    op_log(g.conn, g.ctx, 'sys_user', g.ctx.user['id'], 'CHANGE_PASSWORD', None, None)
+    return ok({'token': token})
+
+
 def _user_view(user, company, roles):
     return {
         'userId': user['id'],

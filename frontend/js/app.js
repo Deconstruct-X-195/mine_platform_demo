@@ -6,6 +6,9 @@
     overview: ['总览', '#/overview'],
     demand: ['需求管理', '#/demand'],
     price: ['基准价行情', '#/price'],
+    mall: ['采购商城', '#/mall'],
+    mall_detail: ['货源详情', null],
+    mall_orders: ['我的认购', null],
     inquiry: ['询价报价', '#/inquiry'],
     demand_group_sup: ['需求归集', '#/demand-group-sup'],
     order: ['订单管理', '#/order'],
@@ -16,6 +19,10 @@
     port_price: ['价格趋势详情', '#/port-price'],
     price_records: ['价格行情详情', '#/price-records'],
     admin_companies: ['企业准入', '#/admin-companies'],
+    xsale_center: ['集销管理', null],
+    xsale_audit: ['货源审核', '#/xsale-audit'],
+    xsale_audit_detail: ['货源审核详情', null],
+    xsale_pool: ['供给池运营', '#/xsale-pool'],
     company_center: ['企业准入', null],
     company_list: ['准入申请列表', '#/company-list'],
     company_archive: ['企业档案信息', '#/company-archive'],
@@ -33,10 +40,15 @@
     alerts: ['预警处理', '#/alerts'],
     dict: ['状态字典', '#/dict'],
     logs: ['操作日志', '#/logs'],
+    /* 供应商端销售管理：一级分组 + 二级菜单 */
+    sales_center: ['销售管理', null],
+    sale_publish: ['货源发布', '#/sale-publish'],
+    sale_source: ['我的货源', '#/sale-source'],
+    sale_response: ['认购响应', '#/sale-response'],
   };
   // 二级菜单：父级键 → 子菜单键顺序（父级不可点击，仅作分组标题）
-  const MENU_GROUPS = { quote_center: ['quote_inquiry', 'quote_history'], company_center: ['company_list', 'company_archive'], demand_pool: ['demand_list', 'demand_aggr', 'demand_group', 'demand_changes'] };
-  const MENU_PARENT = { quote_inquiry: 'quote_center', quote_history: 'quote_center', company_list: 'company_center', company_archive: 'company_center', demand_list: 'demand_pool', demand_aggr: 'demand_pool', demand_group: 'demand_pool', demand_changes: 'demand_pool' };
+  const MENU_GROUPS = { quote_center: ['quote_inquiry', 'quote_history'], company_center: ['company_list', 'company_archive'], demand_pool: ['demand_list', 'demand_aggr', 'demand_group', 'demand_changes'], sales_center: ['sale_publish', 'sale_source', 'sale_response'], xsale_center: ['xsale_pool', 'xsale_audit', 'mall'] };
+  const MENU_PARENT = { quote_inquiry: 'quote_center', quote_history: 'quote_center', company_list: 'company_center', company_archive: 'company_center', demand_list: 'demand_pool', demand_aggr: 'demand_pool', demand_group: 'demand_pool', demand_changes: 'demand_pool', sale_publish: 'sales_center', sale_source: 'sales_center', sale_response: 'sales_center', xsale_pool: 'xsale_center', xsale_audit: 'xsale_center', mall: 'xsale_center' };
   // 角色级菜单名覆盖：键为角色，值为 { 菜单键: 显示名 }
   const MENU_ROLE_LABEL = { STEEL_BUYER: { inquiry: '采购询价' } };
   function menuLabel(user, code) {
@@ -79,12 +91,12 @@
 
   function menuLinks(user) {
     let codes = (user.menus || []).filter((c) => MENU_META[c]);
-    // 钢厂/供应商：基准价行情固定放总览下方（钢厂原有位置前移；供应商新增）
+    // 钢厂：基准价行情菜单改为「采购商城」（#/mall），固定放总览下方；供应商仍保留基准价行情
     if ((user.roles || []).some((r) => r === 'STEEL_BUYER' || r === 'SUPPLIER')) {
-      const pi = codes.indexOf('price');
-      if (pi >= 0) codes.splice(pi, 1);
+      ['price', 'mall'].forEach((c) => { const i = codes.indexOf(c); if (i >= 0) codes.splice(i, 1); });
       const ov = codes.indexOf('overview');
-      codes.splice(ov >= 0 ? ov + 1 : 0, 0, 'price');
+      const code = (user.roles || []).indexOf('STEEL_BUYER') >= 0 ? 'mall' : 'price';
+      codes.splice(ov >= 0 ? ov + 1 : 0, 0, code);
     }
     // 企业准入展开为二级菜单（准入申请列表 / 企业档案信息）
     const acIdx = codes.indexOf('admin_companies');
@@ -92,6 +104,9 @@
     // 需求归集展开为二级菜单（需求列表 / 订单归集 / 需求归集 / 变更申请审核）
     const dpIdx = codes.indexOf('demand_pool');
     if (dpIdx >= 0) codes.splice(dpIdx, 1, 'demand_list', 'demand_aggr', 'demand_group', 'demand_changes');
+    // 集销管理展开为二级菜单（集销工作台 / 货源审核 / 供给池运营）
+    const xcIdx = codes.indexOf('xsale_center');
+    if (xcIdx >= 0) codes.splice(xcIdx, 1, 'xsale_pool', 'xsale_audit', 'mall');
     const nodes = [];
     const used = {};
     codes.forEach((code) => {
@@ -129,8 +144,10 @@
       UI.h('div', { class: 'main' },
         UI.h('div', { class: 'topbar' },
           UI.h('div', { class: 'page-title', id: 'page-title' }, ''),
-          UI.h('button', { class: 'sm bigscreen-btn', id: 'bigscreen-btn', title: '在新窗口打开政务大屏',
-            style: 'display:none', onclick: () => window.open('/bigscreen/', '_blank') }, '政务大屏'),
+          UI.h('button', { class: 'sm bigscreen-btn', id: 'bigscreen-btn', title: '打开政务大屏',
+            style: 'display:none',
+            /* 同窗跳转：预览面板/嵌入环境对 window.open 新标签不可靠，浏览器返回键可回平台 */
+            onclick: () => { location.href = '/bigscreen/'; } }, '政务大屏'),
           bell,
           UI.h('div', { class: 'user-box' },
             UI.h('b', {}, user.realName || user.username),
@@ -317,6 +334,7 @@
     root.innerHTML = '';
     const box = UI.h('div', { class: 'auth-wrap' });
     root.appendChild(box);
+    if (window.Store && API.currentUser()) Store.setUser(API.currentUser());   /* 集销单据身份绑定 */
     if (window.Pages && window.Pages[pageKey]) window.Pages[pageKey](box, API.currentUser());
     else window.Pages.login(box, null);
   }

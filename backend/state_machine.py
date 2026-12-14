@@ -52,15 +52,9 @@ TRANSITIONS = {
         # PENDING_PICKUP/PENDING_TRANSPORT：集采聚合订单先收集各钢厂提货计划，再制定运输方案
         'PENDING_PICKUP': ['PENDING_TRANSPORT', 'CANCELLED'],
         'PENDING_TRANSPORT': ['PERFORMING', 'CANCELLED'],
-        'PENDING_CONFIRM': ['PENDING_CONTRACT', 'PENDING_PICKUP', 'CANCELLED'],
-        'PENDING_CONTRACT': ['PENDING_EFFECT', 'CANCELLED'],
-        'PENDING_EFFECT': ['PERFORMING', 'PENDING_CONTRACT', 'CANCELLED'],  # 作废合同回到待生成
+        # 平台不做合同（2026-12-12）：供应商确认后归集单收集提货计划、普通单直接履约
+        'PENDING_CONFIRM': ['PENDING_PICKUP', 'PERFORMING', 'CANCELLED'],
         'PERFORMING': ['COMPLETED'],
-    },
-    'biz_contract': {
-        'PENDING_GENERATE': ['PENDING_BUYER', 'VOID'],
-        'PENDING_BUYER': ['PENDING_SUPPLIER', 'VOID'],
-        'PENDING_SUPPLIER': ['EFFECTIVE', 'VOID'],
     },
     'biz_waybill': {
         # 承运商端已下线：运单创建即确认生效（平台承担运输），直接进入待发运

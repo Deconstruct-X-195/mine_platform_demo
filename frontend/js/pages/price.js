@@ -3,9 +3,9 @@
   window.Pages = window.Pages || {};
   const PB = { WET: '湿基', DRY: '干基' };
 
-  /* -------- 钢厂：基准价行情（港口筛选：选择哪个港口就展示哪个港口的今日基准价与走势；默认黄骅港） -------- */
+  /* -------- 基准价行情面板（「基准价行情」页与总览页共用组件，原样搬移）：港口筛选驱动今日基准价与走势同步过滤，默认黄骅港 -------- */
   const GRADE_OF = { 'PB粉': 61.5, '中华混一号': 61.5 };
-  Pages.price = async function (page) {
+  Pages.pricePanels = async function (page) {
     const d = await API.get('/base-prices/current');
     /* 港口选项：今日基准价 + 走势数据中出现过的港口去重排序 */
     const portSet = new Set();
@@ -102,5 +102,8 @@
     }
     portSelA.addEventListener('change', () => applyPort(portSelA.value));
   };
+
+  /* 钢厂：基准价行情页（面板组件已同步挂载到总览页待办事项下方，此处复用同一组件） */
+  Pages.price = function (page) { return Pages.pricePanels(page); };
 
 })();

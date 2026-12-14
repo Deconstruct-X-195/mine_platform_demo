@@ -111,25 +111,6 @@ def scan_alerts(conn, now=None):
           AND EXISTS (SELECT 1 FROM biz_waybill w
                       WHERE w.id=a.biz_id AND w.actual_arrive_at IS NOT NULL)
     """)
-    # 3. 合同逾期未签：待签超 3 日
-    rows = qall(conn, """
-        SELECT c.id, c.order_id, o.buyer_id, o.supplier_id
-        FROM biz_contract c JOIN biz_order o ON o.id = c.order_id
-        WHERE c.is_deleted=0 AND o.is_deleted=0
-          AND c.status IN ('PENDING_BUYER','PENDING_SUPPLIER')
-          AND c.created_at < %s - interval '3 days'
-    """, (now,))
-    for c in rows:
-        if create_alert(conn, 'CONTRACT_SIGN_DELAY', 'ORDER', c['order_id'], [c['buyer_id'], c['supplier_id']]):
-            created += 1
-    execute(conn, """
-        UPDATE biz_alert a SET status='CLOSED', handled_at=now(), updated_at=now(),
-               handler_remark='合同已生效或失效，自动解除'
-        WHERE a.alert_type='CONTRACT_SIGN_DELAY' AND a.status IN ('PENDING','PROCESSING')
-          AND EXISTS (
-            SELECT 1 FROM biz_order o WHERE o.id=a.biz_id AND o.status NOT IN
-              ('PENDING_EFFECT','PENDING_CONTRACT'))
-    """)
     # 4. 结算逾期未确认：待确认超 5 日
     rows = qall(conn, """
         SELECT s.id, s.order_id, o.buyer_id, o.supplier_id

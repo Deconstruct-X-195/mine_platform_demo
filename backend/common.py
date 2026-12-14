@@ -216,7 +216,9 @@ def validate_phone(phone):
 
 
 def validate_password(pwd):
-    """密码长度≥8位，须同时包含字母和数字（PRD 4.1）。"""
+    """密码长度≥8位，须同时包含字母和数字（PRD 4.1）；非字符串入参统一 40001（防 len() TypeError 500）。"""
+    if not isinstance(pwd, str):
+        raise ApiError(40001, '密码格式错误')
     if not pwd or len(pwd) < 8 or not re.search(r'[A-Za-z]', pwd) or not re.search(r'\d', pwd):
         raise ApiError(40001, '密码长度至少8位，且须同时包含字母和数字')
 
@@ -228,7 +230,7 @@ def require_fields(params, *names):
             raise ApiError(40001, '参数缺失：%s' % n)
 
 
-def decimal_field(params, name, positive=True, required=True):
+def decimal_field(params, name, positive=True, required=True, max_val=None):
     v = params.get(name)
     if v is None or v == '':
         if required:
@@ -242,6 +244,8 @@ def decimal_field(params, name, positive=True, required=True):
     # （如 settlement.settleQty 选填传 0 绕过校验）；允许 0 的字段用 positive=False 显式声明
     if positive and d <= 0:
         raise ApiError(40001, '%s 必须大于0' % name)
+    if max_val is not None and d > Decimal(str(max_val)):
+        raise ApiError(40001, '%s 超出上限（≤%s）' % (name, max_val))
     return d
 
 
