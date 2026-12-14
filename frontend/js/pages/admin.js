@@ -2033,8 +2033,8 @@
     }
   };
 
-  /* -------- 订单管理（集采订单：提货计划汇总 → 运输方案） -------- */
-  Pages.order_admin = async function (page) {
+  /* -------- 订单管理（集采订单：提货计划汇总 → 运输方案；D20：新增集销订单 SO 只读页签） -------- */
+  Pages.order_admin = async function (page, user) {
     let pageNo = 1;
     const SIZE = 10;
     let status = '';
@@ -2046,6 +2046,18 @@
     const pagerBox = UI.h('div', {});
     const kw = UI.input('text', '', { placeholder: '订单号（模糊）', style: 'width:180px' });
     const search = () => { keyword = kw.value.trim(); pageNo = 1; load(); };
+    /* D20：集采订单 / 集销订单(SO) 页签——集销面板复用 order.js renderXsOrders（平台管理员传入 → 只读） */
+    const lineBar = UI.h('div', { class: 'my-toolbar', style: 'display:flex;align-items:center' });
+    const collectCard = UI.h('div', {}, listBox, pagerBox);
+    const xsBox = UI.h('div', { style: 'display:none' });
+    function setLine(v) {
+      lineBar.replaceChildren(
+        UI.h('button', { class: 'sm' + (v === 'collect' ? ' primary' : ''), onclick: () => setLine('collect') }, '集采订单'),
+        UI.h('button', { class: 'sm' + (v === 'xs' ? ' primary' : ''), onclick: () => setLine('xs') }, '集销订单(SO)'));
+      collectCard.style.display = v === 'collect' ? '' : 'none';
+      xsBox.style.display = v === 'xs' ? '' : 'none';
+      if (v === 'xs' && window.Pages.renderXsOrders) Pages.renderXsOrders(user, xsBox);
+    }
     /* 面板拆分：标题面板（标题+筛选/查询，全为筛选类）与数据面板两块独立 */
     page.appendChild(UI.h('div', { class: 'card' },
       UI.h('div', { class: 'toolbar stacked' },
@@ -2054,9 +2066,8 @@
         UI.statusFilter('ORDER', (v) => { status = v; pageNo = 1; load(); }),
         kw,
         UI.h('button', { class: 'primary', onclick: search }, '查询'))));
-    page.appendChild(UI.h('div', { class: 'card' },
-      listBox,
-      pagerBox));
+    page.appendChild(UI.h('div', { class: 'card' }, lineBar, collectCard, xsBox));
+    setLine('collect');
     await load();
 
     async function load() {
@@ -2255,28 +2266,15 @@
       },
       biz_order: {
         label: '订单', kind: 'ORDER',
-        intro: '定标成交后生成的采购订单，经确认、签署合同后进入履约。',
+        intro: '定标成交后生成的采购订单，经供应商确认后进入履约（平台不做合同，签约与结算由供需双方线下完成）。',
         desc: {
           PENDING_CONFIRM: '订单已生成，等待供应商确认接单，超时未确认将自动失效',
-          PENDING_CONTRACT: '供应商已确认，等待生成合同并完成签署',
-          PENDING_EFFECT: '双方已上传签署件，等待运营端合同归集生效',
-          PERFORMING: '合同已生效，进入发货、运输、签收与验收环节（付款结算线下完成）',
+          PENDING_PICKUP: '供应商已确认，等待各参与钢厂提交提货计划',
+          PENDING_TRANSPORT: '提货计划齐备，等待平台制定运输方案',
+          PERFORMING: '供应商已确认，进入发货、运输、签收与验收环节（付款结算线下完成）',
           COMPLETED: '供需双方确认验收完成，订单归档',
           CANCELLED: '订单被取消或超时未确认而失效',
         },
-        notes: ['合同作废后，订单会退回"待签合同"，重新走合同生成与签署流程'],
-      },
-      biz_contract: {
-        label: '合同', kind: 'CONTRACT',
-        intro: '订单确认后由系统生成合同，双方线下签署并上传签署件，运营端归集后生效。',
-        desc: {
-          PENDING_GENERATE: '订单确认后等待生成合同文本',
-          PENDING_BUYER: '合同已生成，线下签署中，等待需方（钢厂）上传签署件',
-          PENDING_SUPPLIER: '需方已上传，线下签署中，等待供应商上传签署件',
-          EFFECTIVE: '双方签署件已由运营端归集，合同正式生效，可据此履约',
-          VOID: '合同已作废，需重新生成并签署',
-        },
-        notes: ['合同为线下签署：双方分别上传本方签署件，运营端「合同归集」完成后合同生效；已生效的合同不可作废'],
       },
       biz_waybill: {
         label: '运单', kind: 'WAYBILL',
@@ -2288,17 +2286,6 @@
           SIGNED: '收货方完成签收，运输环节结束',
           CANCELLED: '运单被取消（如发运前取消），不再流转',
         },
-      },
-      biz_settlement: {
-        label: '结算单', kind: 'SETTLEMENT',
-        intro: '到货质检后按实收数量生成的结算单据，供需双方先后确认。',
-        desc: {
-          PENDING_CONFIRM_SUPPLIER: '结算单已生成，等待供应商核对确认',
-          PENDING_CONFIRM_BUYER: '供应商已确认，等待需方（钢厂）确认',
-          CONFIRMED: '双方确认完成，可登记付款',
-          COMPLETED: '付款完成，结算闭环',
-        },
-        notes: ['结算金额由系统按"单价×实收数量−扣罚"计算，实收与订单数量的偏差计入结算'],
       },
       biz_alert: {
         label: '预警', kind: 'ALERT',
@@ -2331,9 +2318,9 @@
         UI.h('div', {}, '数据来源：内容由系统状态机直接输出，与各业务单据实际执行的流转校验完全一致，随系统版本自动更新。'),
         UI.h('div', {}, '更新规则：状态定义与流转规则随业务流程版本统一调整；每次状态变化均写入操作日志，历史留痕可追溯。')));
 
-    // 展示顺序：按业务流程排列（需求→询价→报价→议价→订单→合同→运单→结算→预警→准入），未识别的实体追加在末尾
+    // 展示顺序：按业务流程排列（需求→询价→报价→议价→订单→运单→预警→准入），未识别的实体追加在末尾
     const ORDER = ['biz_demand', 'biz_inquiry', 'biz_quote', 'biz_bargain', 'biz_order',
-      'biz_contract', 'biz_waybill', 'biz_settlement', 'biz_alert', 'ent_company'];
+      'biz_waybill', 'biz_alert', 'ent_company'];
     const bizKeys = Object.keys(d.transitions || {});
     bizKeys.sort((a, b) => {
       const ia = ORDER.indexOf(a), ib = ORDER.indexOf(b);

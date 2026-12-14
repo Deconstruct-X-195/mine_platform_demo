@@ -4,6 +4,33 @@
 
   /* -------- 企业信息维护 -------- */
   Pages.profile = async function (page, user) {
+    async function changePwdModal() {
+      const oldPwd = UI.input('password', '', { placeholder: '请输入原密码', autocomplete: 'current-password' });
+      const newPwd = UI.input('password', '', { placeholder: '至少 8 位，须同时包含字母与数字', autocomplete: 'new-password' });
+      const newPwd2 = UI.input('password', '', { placeholder: '再次输入新密码', autocomplete: 'new-password' });
+      const m = UI.modal('修改登录密码', UI.h('form', { onsubmit: (e) => e.preventDefault() },
+        /* 纵向排列（不用两列 form-grid）：原密码 → 新密码 → 确认新密码 依次下一行 */
+        UI.h('div', {},
+          UI.formRow('原密码', oldPwd, true),
+          UI.formRow('新密码', newPwd, true),
+          UI.formRow('确认新密码', newPwd2, true))), [
+        UI.h('button', { class: 'primary', onclick: async () => {
+          const o = oldPwd.value, n = newPwd.value, n2 = newPwd2.value;
+          if (!o) { UI.toast('请输入原密码', 'err'); return; }
+          if (!n || n.length < 8 || !/[A-Za-z]/.test(n) || !/\d/.test(n)) {
+            UI.toast('新密码至少 8 位，且须同时包含字母与数字', 'err'); return;
+          }
+          if (n === o) { UI.toast('新密码不能与原密码相同', 'err'); return; }
+          if (n !== n2) { UI.toast('两次输入的新密码不一致', 'err'); return; }
+          /* 改密成功：后端撤销全部存量 token，用返回的新 token 无缝换发本地登录态 */
+          const r = await API.post('/auth/password', { oldPassword: o, newPassword: n });
+          API.saveAuth((r && r.token) || '', API.currentUser());
+          UI.toast('密码修改成功，当前登录态已换发', 'ok');
+          m.close();
+        } }, '修 改 密 码'),
+        UI.h('button', { onclick: () => m.close() }, '取 消')], { noAutoClose: true });
+    }
+
     const d = await API.get('/companies/me');
     // BUG-05 修复：后端 /companies/me 对企业用户返回平铺企业字段（顶层，另附
     // qualifications 列表），对平台管理员返回 {company: null, qualifications: []}。
@@ -11,7 +38,8 @@
     const c = d.company || (d.companyName || d.company_name ? d : null);
     if (!c) {
       page.appendChild(UI.h('div', { class: 'card' },
-        UI.h('div', { class: 'empty' }, '平台管理员无企业档案，仅可使用运营后台功能')));
+        UI.h('div', { class: 'empty' }, '平台管理员无企业档案，仅可使用运营后台功能'),
+        UI.h('button', { class: 'primary', onclick: changePwdModal, style: 'margin-top:8px' }, '修改密码')));
       return;
     }
     const name = c.companyName || c.company_name || '-';
@@ -38,7 +66,8 @@
           entTag)),
       UI.h('div', { class: 'spacer' }),
       UI.statusTag('AUDIT', audit),
-      UI.h('button', { class: 'primary', onclick: editForm }, '信息维护')));
+      UI.h('button', { class: 'primary', onclick: editForm }, '信息维护'),
+      UI.h('button', { class: 'primary', onclick: changePwdModal, style: 'margin-left:8px' }, '修改密码')));
 
     /* 审核状态提示条：信息变更审核中显示专属文案 */
     const tips = {

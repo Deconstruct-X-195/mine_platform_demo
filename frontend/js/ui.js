@@ -233,10 +233,13 @@
     const minSpan = Math.abs(rawMax) * 0.02 || 1;
     if (span < minSpan) span = minSpan;
     if (fixedStep) {
-      const n = Math.max(3, Math.ceil(span / fixedStep));
+      let n = Math.max(3, Math.ceil(span / fixedStep));
       const center = (rawMin + rawMax) / 2;
       const lo = Math.floor((center - n * fixedStep / 2) / fixedStep) * fixedStep;
-      return { lo, hi: lo + n * fixedStep, step: fixedStep };
+      let hi = lo + n * fixedStep;
+      /* 顶格补档：数据超过当前上界时纵轴自动加档，确保 hi ≥ 数据最大值（全部趋势可见） */
+      while (hi < rawMax) { hi += fixedStep; n += 1; }
+      return { lo, hi, step: fixedStep };
     }
     const rough = span / 3;
     const mag = Math.pow(10, Math.floor(Math.log10(rough)));

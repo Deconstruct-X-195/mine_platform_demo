@@ -136,9 +136,9 @@ def confirm_order(oid):
         raise ApiError(40901, '订单状态为 %s，不可确认' % row['status'])
     if datetime.now() > row['confirm_deadline']:
         raise ApiError(40901, '已超过确认截止时间（48h）')
-    # 集采聚合订单（buyer_id 为空）：供应商确认后进入提货计划收集；普通订单进入合同环节
+    # 集采聚合订单（buyer_id 为空）：供应商确认后进入提货计划收集；普通订单直接进入履约（平台不做合同）
     aggregated = row['buyer_id'] is None
-    to = 'PENDING_PICKUP' if aggregated else 'PENDING_CONTRACT'
+    to = 'PENDING_PICKUP' if aggregated else 'PERFORMING'
     transition(g.conn, g.ctx, 'biz_order', '订单', 'biz_order', oid, to,
                node_biz_type='ORDER', node_code='ORDER_CONFIRMED')
     if aggregated:
@@ -152,8 +152,9 @@ def confirm_order(oid):
                      % (row['order_no'], format(m['quantity'], '.3f')), 'ORDER', oid,
                      need_action=True)
     else:
-        send_msg(g.conn, row['buyer_id'], '订单已确认', '订单 %s 供应商已确认，请生成并签署合同。' % row['order_no'],
-                 'ORDER', oid, need_action=True)
+        send_msg(g.conn, row['buyer_id'], '订单已确认',
+                 '订单 %s 供应商已确认，进入履约阶段（平台仅撮合与订单形成，履约由供需双方线下完成）。'
+                 % row['order_no'], 'ORDER', oid, need_action=True)
     return ok({'id': oid, 'status': to})
 
 
@@ -268,13 +269,6 @@ def order_detail(oid):
         SELECT quantity FROM biz_order_member
         WHERE order_id=%s AND company_id=%s AND is_deleted=0 LIMIT 1
         """, (oid, g.ctx.company['id'])) or {}).get('quantity') if g.ctx.company else None
-    contracts = qall(g.conn, """
-        SELECT id, contract_no AS "contractNo", version, status, file_url AS "fileUrl",
-               file_hash AS "fileHash", buyer_sign_at AS "buyerSignAt", supplier_sign_at AS "supplierSignAt",
-               void_reason AS "voidReason", created_at AS "createdAt"
-        FROM biz_contract WHERE order_id=%s AND is_deleted=0 ORDER BY version DESC
-        """, (oid,))
-    data['contracts'] = json_payload(contracts)
     return ok(data)
 
 
@@ -326,10 +320,6 @@ def order_fulfillment(oid):
     data['qualityChecks'] = json_payload(qall(g.conn, """
         SELECT check_no, arrived_qty, conclusion, created_at FROM biz_quality_check
         WHERE order_id = %s AND is_deleted = 0 ORDER BY id DESC""", (oid,)))
-    # 结算
-    data['settlement'] = json_payload(q1(g.conn, """
-        SELECT settle_no, settle_qty, unit_price, adjust_amount, status, created_at
-        FROM biz_settlement WHERE order_id = %s AND is_deleted = 0 ORDER BY id DESC""", (oid,)))
     return ok(data)
 
 
@@ -407,12 +397,9 @@ def buyer_overview():
             "SELECT count(*) AS c FROM biz_demand d WHERE d.company_id=%s"
             " AND d.status='SUBMITTED' AND d.is_deleted=0", (cid,)),
         'inTransit': count(in_transit_sql, oa),
-        'pendingPay': count(
-            "SELECT count(*) AS c FROM biz_settlement st JOIN biz_order o ON o.id=st.order_id"
-            " WHERE st.is_deleted=0 AND st.status='CONFIRMED' AND " + own, oa),
     }
 
-    # 全流程 8 阶段计数（hash 为可跳转菜单，付款结算板块已下线故无跳转）
+    # 全流程 7 阶段计数（hash 为可跳转菜单）
     flow = [
         {'label': '需求确认', 'hash': '#/demand', 'count': count(
             "SELECT count(*) AS c FROM biz_demand d WHERE d.company_id=%s"
@@ -433,14 +420,10 @@ def buyer_overview():
         {'label': '到货验收', 'hash': '#/track', 'count': count(
             "SELECT count(*) AS c FROM biz_waybill w JOIN biz_order o ON o.id=w.order_id"
             " WHERE w.is_deleted=0 AND w.status='ARRIVED' AND " + own, oa)},
-        {'label': '付款结算', 'hash': '', 'count': count(
-            "SELECT count(*) AS c FROM biz_settlement st JOIN biz_order o ON o.id=st.order_id"
-            " WHERE st.is_deleted=0 AND st.status IN ('PENDING_CONFIRM_SUPPLIER',"
-            "'PENDING_CONFIRM_BUYER','CONFIRMED') AND " + own, oa)},
     ]
 
     # 待办事项（与供应商端 todos 结构一致，与小铃铛任务页签同口径）：
-    # 采购计划待提交/重提 · 询价待评审/议价中 · 订单待确认 · 合同待签署 · 结算单待确认 · 到货待签收
+    # 采购计划待提交/重提 · 询价待评审/议价中 · 订单待确认 · 到货待签收
     todos = []
     for r in qall(g.conn, """
             SELECT d.demand_no, d.status, d.updated_at FROM biz_demand d
@@ -476,20 +459,6 @@ def buyer_overview():
                   AND m2.buyer_confirm_at IS NOT NULL)
             ORDER BY o.updated_at DESC LIMIT 20""", oa + [cid]):
         todos.append({'kind': 'CONFIRM', 'main': '订单 %s 待确认' % r['order_no'],
-                      'time': r['updated_at']})
-    for r in qall(g.conn, """
-            SELECT c.contract_no, c.updated_at FROM biz_contract c
-            JOIN biz_order o ON o.id=c.order_id
-            WHERE c.is_deleted=0 AND c.status='PENDING_BUYER' AND """ + own + """
-            ORDER BY c.updated_at DESC LIMIT 20""", oa):
-        todos.append({'kind': 'CONTRACT', 'main': '合同 %s 待签署（需方）' % r['contract_no'],
-                      'time': r['updated_at']})
-    for r in qall(g.conn, """
-            SELECT s.settle_no, s.updated_at FROM biz_settlement s
-            JOIN biz_order o ON o.id=s.order_id
-            WHERE s.is_deleted=0 AND s.status='PENDING_CONFIRM_BUYER' AND """ + own + """
-            ORDER BY s.updated_at DESC LIMIT 20""", oa):
-        todos.append({'kind': 'SETTLE', 'main': '结算单 %s 待确认' % r['settle_no'],
                       'time': r['updated_at']})
     for r in qall(g.conn, """
             SELECT w.waybill_no, w.updated_at FROM biz_waybill w JOIN biz_order o ON o.id=w.order_id

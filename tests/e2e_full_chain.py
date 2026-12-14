@@ -441,31 +441,8 @@ def run():
     qcs = steel.get('/orders/%d/quality-checks' % oid)['list']
     check('T17 质检记录 3 条', len(qcs) == 3, [x['checkNo'] for x in qcs])
 
-    # ---- T18 结算双向确认 ----
-    print('\n[T18] 结算与双向确认')
-    total = 812.00 * 46000
-    st = steel.post('/orders/%d/settlements' % oid, {'settleDesc': 'E2E 结算'})
-    sid_ = st['id']
-    check('T18 结算数量默认最近质检实收', float(st['settle_qty']) == 46000, st)
-    check('T18 金额系统计算', float(st['total_amount']) == total, st['total_amount'])
-    check('T18 初始待供应商确认', st['status'] == 'PENDING_CONFIRM_SUPPLIER', st)
-    s, c, m = sup3.try_code('POST', '/orders/%d/settlements' % oid, {})
-    check('T18 供应商无权生成结算(40301)', c == 40301, m)
-    r = sup3.put('/settlements/%d/confirm' % sid_, {})
-    check('T18 供方确认后待需方', r['status'] == 'PENDING_CONFIRM_BUYER', r)
-    s, c, m = sup3.try_code('PUT', '/settlements/%d/confirm' % sid_, {})
-    check('T18 冻结后不可重复确认(40901)', c == 40901, m)
-    r = steel.put('/settlements/%d/confirm' % sid_, {})
-    check('T18 双向确认后 CONFIRMED', r['status'] == 'CONFIRMED', r)
-
-    # ---- T19 付款登记与归档导出 ----
-    print('\n[T19] 付款登记与归档导出')
-    pay = steel.post('/settlements/%d/payments' % sid_,
-                     {'amount': total, 'payDate': today, 'payDesc': 'E2E 付款登记'})
-    check('T19 生成付款单', str(pay.get('paymentNo', '')).startswith('FK'), pay)
-    std = steel.get('/settlements/%d' % sid_)
-    check('T19 付款后结算 COMPLETED', std['status'] == 'COMPLETED', std)
-    check('T19 付款记录可查', len(std.get('payments', [])) == 1, std.get('payments'))
+    # ---- T19 完成确认与归档导出（结算与付款由供需双方线下完成，平台不做结算） ----
+    print('\n[T19] 完成确认与归档导出')
     # 完成确认（2026-11-24 迭代）：全部钢厂成员与供应商 finish-confirm 齐备后订单自动完成并归档
     steel.post('/orders/%d/finish-confirm' % oid, {})
     steel2.post('/orders/%d/finish-confirm' % oid, {})
@@ -482,8 +459,6 @@ def run():
     print('\n[AC-24] 越权隔离与消息')
     s, c, m = sup2.try_code('GET', '/orders/%d' % oid)
     check('AC-24 无关方不可见订单(40301)', c == 40301, m)
-    s, c, m = sup2.try_code('GET', '/settlements/%d' % sid_)
-    check('AC-24 无关方不可见结算(40301)', c == 40301, m)
     ms = sup3.get('/messages', isRead='0')['list']
     check('消息通知已送达', len(ms) > 0, '未读 %d 条' % len(ms))
 

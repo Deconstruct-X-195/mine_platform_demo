@@ -26,9 +26,10 @@ from . import forecast  # noqa: E402,F401  远期预报
 from . import inquiry   # noqa: E402,F401  询价与报价
 from . import bargain   # noqa: E402,F401  议价
 from . import order     # noqa: E402,F401  订单与定标
-from . import contract  # noqa: E402,F401  合同
+from . import settlement  # noqa: E402,F401 质检/完成确认/归档
 from . import logistics  # noqa: E402,F401 物流方案与运单
 from . import track     # noqa: E402,F401  履约时间轴
 from . import alert     # noqa: E402,F401  预警
 from . import settlement  # noqa: E402,F401 质检/结算/付款/归档
 from . import message   # noqa: E402,F401  站内消息
+from . import xsale      # noqa: E402,F401  集销业务（货源/认购/订单/动态，R1/R2 落库版）

@@ -142,18 +142,18 @@ def list_todos():
                      'biz_alert': 'ALERT', 'biz_aggregated_order': 'ORDER', 'biz_aggregated_demand': 'DEMAND'}
 
     def hash_of(biz_type):
-        """按业务类型 + 当前角色返回跳转页。"""
+        """按业务类型 + 当前角色返回跳转页（合同跳订单页处理签署；结算板块已下线）。"""
         if g.ctx.is_plat:
-            return {'CONTRACT': '#/contract-admin', 'COMPANY': '#/admin-companies',
+            return {'COMPANY': '#/admin-companies',
                     'WAYBILL': '#/logistics-dispatch', 'ORDER': '#/logistics-dispatch',
-                    'SETTLEMENT': '#/settlement-stats', 'INQUIRY': '#/quote-inquiry',
+                    'INQUIRY': '#/quote-inquiry',
                     'DEMAND': '#/demand-list'}.get(biz_type, '')
         if 'LOGISTICS_CARRIER' in roles:
             return '#/waybill'
         if 'SUPPLIER' in roles:
-            return {'CONTRACT': '#/contract', 'ORDER': '#/order', 'SETTLEMENT': '#/settlement',
+            return {'CONTRACT': '#/order', 'ORDER': '#/order',
                     'INQUIRY': '#/inquiry', 'DEMAND': '#/inquiry'}.get(biz_type, '')
-        return {'CONTRACT': '#/contract', 'ORDER': '#/order', 'SETTLEMENT': '#/settlement',
+        return {'CONTRACT': '#/order', 'ORDER': '#/order',
                 'WAYBILL': '#/track', 'DEMAND': '#/demand'}.get(biz_type, '')
 
     if box == 'done':
@@ -175,19 +175,11 @@ def list_todos():
         # 在办申请 / 已办申请：与我相关的单据按状态归类（平台可见全部）
         doing = box == 'doing'
         cond = {
-            'CONTRACT': ("c.status IN ('PENDING_GENERATE','PENDING_BUYER','PENDING_SUPPLIER')"
-                         if doing else "c.status IN ('EFFECTIVE','VOID')"),
-            'ORDER': ("o.status IN ('PENDING_CONFIRM','PENDING_CONTRACT','PENDING_EFFECT','PERFORMING')"
+            'ORDER': ("o.status IN ('PENDING_CONFIRM','PERFORMING')"
                       if doing else "o.status IN ('COMPLETED','CANCELLED')"),
         }
         scope = '' if g.ctx.is_plat else ' AND (o.buyer_id=%s OR o.supplier_id=%s)'
         sargs = [] if g.ctx.is_plat else [cid, cid]
-        for r in qall(g.conn, """
-                SELECT c.id, c.contract_no AS t, c.created_at FROM biz_contract c
-                JOIN biz_order o ON o.id=c.order_id
-                WHERE c.is_deleted=0 AND """ + cond['CONTRACT'] + scope +
-                " ORDER BY c.id DESC LIMIT 20", sargs):
-            add('CONTRACT', r['id'], BIZ_LABEL['CONTRACT'] + '：' + r['t'], r['created_at'], hash_of('CONTRACT'))
         for r in qall(g.conn, """
                 SELECT id, order_no AS t, created_at FROM biz_order o
                 WHERE is_deleted=0 AND """ + cond['ORDER'] + scope +
@@ -204,14 +196,6 @@ def list_todos():
                 WHERE w.is_deleted=0 AND w.status """ + wstat + wscope +
                 " ORDER BY w.id DESC LIMIT 20", wargs):
             add('WAYBILL', r['id'], BIZ_LABEL['WAYBILL'] + '：' + r['t'], r['created_at'], hash_of('WAYBILL'))
-        for r in qall(g.conn, """
-                SELECT s.id, s.settle_no AS t, s.created_at FROM biz_settlement s
-                JOIN biz_order o ON o.id=s.order_id
-                WHERE s.is_deleted=0 AND s.status """ +
-                ("IN ('PENDING_CONFIRM_SUPPLIER','PENDING_CONFIRM_BUYER')" if doing
-                 else "IN ('CONFIRMED','COMPLETED')") + scope +
-                " ORDER BY s.id DESC LIMIT 20", sargs):
-            add('SETTLEMENT', r['id'], BIZ_LABEL['SETTLEMENT'] + '：' + r['t'], r['created_at'], hash_of('SETTLEMENT'))
         if g.ctx.is_plat:
             for r in qall(g.conn, """
                     SELECT id, company_name AS t, created_at FROM ent_company
@@ -224,7 +208,7 @@ def list_todos():
 
     # box=todo：按角色聚合待处理项
     if g.ctx.is_plat:
-        # 运营端：待归集需求 / 变更申请待审核 / 待核验合同 / 待审核企业准入 / 待指派运单
+        # 运营端：待归集需求 / 变更申请待审核 / 收到新报价 / 待审核企业准入 / 待指派运单（平台不做合同核验）
         for r in qall(g.conn, """
                 SELECT id, demand_no AS t, created_at FROM biz_demand
                 WHERE status='SUBMITTED' AND is_deleted=0 ORDER BY id DESC LIMIT 20"""):
@@ -240,10 +224,6 @@ def list_todos():
                 WHERE i.is_deleted=0 AND i.source='PLATFORM' AND i.status IN ('SENT','QUOTING')
                 GROUP BY i.id, i.inquiry_no ORDER BY max(q.created_at) DESC LIMIT 20"""):
             add('QUOTE', r['id'], '收到新报价：%s（%d 条）' % (r['t'], r['c']), r['last_at'], '#/quote-inquiry')
-        for r in qall(g.conn, """
-                SELECT id, contract_no AS t, created_at FROM biz_contract
-                WHERE plat_status='PENDING' AND is_deleted=0 ORDER BY id DESC LIMIT 20"""):
-            add('CONTRACT', r['id'], '合同待核验：' + r['t'], r['created_at'], '#/contract-admin')
         for r in qall(g.conn, """
                 SELECT id, company_name AS t, created_at FROM ent_company
                 WHERE audit_status='PENDING' AND is_deleted=0 ORDER BY id DESC LIMIT 20"""):
@@ -288,20 +268,6 @@ def list_todos():
                     ORDER BY o.updated_at DESC LIMIT 20""", (cid, cid, cid)):
                 add('ORDER', r['id'], '订单待确认：' + r['t'], r['updated_at'], '#/order')
             for r in qall(g.conn, """
-                    SELECT c.id, c.contract_no AS t, c.updated_at FROM biz_contract c
-                    JOIN biz_order o ON o.id=c.order_id
-                    WHERE c.is_deleted=0 AND c.status='PENDING_BUYER' AND (o.buyer_id=%s OR EXISTS (
-                        SELECT 1 FROM biz_order_member m WHERE m.order_id=o.id AND m.company_id=%s AND m.is_deleted=0))
-                    ORDER BY c.updated_at DESC LIMIT 20""", (cid, cid)):
-                add('CONTRACT', r['id'], '合同待签署（需方）：' + r['t'], r['updated_at'], '#/contract')
-            for r in qall(g.conn, """
-                    SELECT s.id, s.settle_no AS t, s.updated_at FROM biz_settlement s
-                    JOIN biz_order o ON o.id=s.order_id
-                    WHERE s.is_deleted=0 AND s.status='PENDING_CONFIRM_BUYER' AND (o.buyer_id=%s OR EXISTS (
-                        SELECT 1 FROM biz_order_member m WHERE m.order_id=o.id AND m.company_id=%s AND m.is_deleted=0))
-                    ORDER BY s.updated_at DESC LIMIT 20""", (cid, cid)):
-                add('SETTLEMENT', r['id'], '结算单待确认：' + r['t'], r['updated_at'], '#/settlement')
-            for r in qall(g.conn, """
                     SELECT w.id, w.waybill_no AS t, w.updated_at FROM biz_waybill w
                     JOIN biz_order o ON o.id=w.order_id
                     WHERE w.is_deleted=0 AND w.status='ARRIVED' AND (o.buyer_id=%s OR EXISTS (
@@ -315,18 +281,6 @@ def list_todos():
                     WHERE inv.supplier_id=%s AND inv.status='INVITED' AND inv.is_deleted=0
                     ORDER BY inv.id DESC LIMIT 20""", (cid,)):
                 add('INQUIRY', r['id'], '询价待报价：' + r['t'], r['created_at'], '#/inquiry')
-            for r in qall(g.conn, """
-                    SELECT c.id, c.contract_no AS t, c.created_at FROM biz_contract c
-                    JOIN biz_order o ON o.id=c.order_id
-                    WHERE o.supplier_id=%s AND c.status='PENDING_SUPPLIER' AND c.is_deleted=0
-                    ORDER BY c.id DESC LIMIT 20""", (cid,)):
-                add('CONTRACT', r['id'], '合同待签署（供方）：' + r['t'], r['created_at'], '#/contract')
-            for r in qall(g.conn, """
-                    SELECT s.id, s.settle_no AS t, s.created_at FROM biz_settlement s
-                    JOIN biz_order o ON o.id=s.order_id
-                    WHERE o.supplier_id=%s AND s.status='PENDING_CONFIRM_SUPPLIER' AND s.is_deleted=0
-                    ORDER BY s.id DESC LIMIT 20""", (cid,)):
-                add('SETTLEMENT', r['id'], '结算单待确认：' + r['t'], r['created_at'], '#/settlement')
         if 'LOGISTICS_CARRIER' in roles:
             for r in qall(g.conn, """
                     SELECT id, waybill_no AS t, created_at FROM biz_waybill

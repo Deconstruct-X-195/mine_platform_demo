@@ -23,6 +23,114 @@
     ];
   }
 
+  /* -------- 集销线订单（Store 演示层）：认购确认成交自动生成 SO 单据，独立生命周期 --------
+     面板设置同集采订单：每行前置方框（勾选导出）+ list-fixed 固定高度 + 一页 10 条分页 */
+  const XS_STATE = { pending: ['待履约', 'orange'], doing: ['履约中', 'blue'], done: ['已完成', 'green'] };
+  function renderXsOrders(user, box) {
+    const list = Store.xorders();
+    const PAGE_SIZE = 10;
+    let curPage = 1;
+    const selected = new Set();
+    const stTxt = (r) => ({ pending: '待履约', doing: '履约中', done: '已完成' }[r.state] || r.state);
+    const listBox = UI.h('div', { class: 'list-fixed' });
+    const pagerBox = UI.h('div');
+    function renderPage() {
+      const totalPages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+      if (curPage > totalPages) curPage = totalPages;
+      const slice = list.slice((curPage - 1) * PAGE_SIZE, curPage * PAGE_SIZE);
+      const headCb = UI.h('input', { type: 'checkbox' });
+      headCb.addEventListener('change', () => {
+        slice.forEach((r) => { if (headCb.checked) selected.add(r.id); else selected.delete(r.id); });
+        renderPage();
+      });
+      listBox.replaceChildren(UI.table([
+        { cls: 'sel-col', label: headCb, render: (r) => {
+            const cb = UI.h('input', { type: 'checkbox' });
+            if (selected.has(r.id)) cb.checked = true;
+            cb.addEventListener('change', () => { if (cb.checked) selected.add(r.id); else selected.delete(r.id); });
+            return cb;
+          } },
+        { key: 'id', label: '订单号' },
+        { key: 'oid', label: '关联认购单' },
+        { key: 'srcId', label: '货源编号' },
+        { key: 'name', label: '品种' },
+        { key: 'port', label: '港口' },
+        { label: '数量(湿吨)', num: true, render: (r) => UI.fmtMoney(r.qty) },
+        { label: '单价(元/湿吨)', num: true, render: (r) => UI.fmtMoney(r.price) },
+        { label: '下单方', render: (r) => r.buyer },
+        { label: '供应商', render: (r) => r.supplier },
+        { label: '交货 / 结算', render: (r) => r.delivery + ' · ' + r.settle },
+        { label: '状态', render: (r) => { const st = XS_STATE[r.state] || ['-', 'gray']; return UI.h('span', { class: 'tag ' + st[1] }, st[0]); } },
+        { label: '操作', render: (r) => xsActs(r, user, () => renderPage()) },
+      ], slice, '暂无集销订单，钢厂认购并经供应商确认成交后自动生成'));
+      pagerBox.replaceChildren();
+      UI.pager(pagerBox, curPage, PAGE_SIZE, list.length, (p) => { curPage = p; renderPage(); });
+    }
+    /* D18：勾选导出（镜像集采订单 batchExport），未勾选给出提示 */
+    function xsExport() {
+      const rows = list.filter((r) => selected.has(r.id));
+      if (!rows.length) { UI.toast('请先勾选集销订单', 'err'); return; }
+      UI.exportPreview({
+        title: '导出预览 — 集销订单',
+        filename: '集销订单导出_' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.csv',
+        head: ['订单号', '关联认购单', '货源编号', '品种', '港口', '数量(湿吨)', '单价(元/湿吨)', '下单方', '供应商', '交货 / 结算', '状态'],
+        rows: rows.map((r) => [r.id, r.oid, r.srcId, r.name, r.port, UI.fmtMoney(r.qty), UI.fmtMoney(r.price),
+          r.buyer, r.supplier, r.delivery + ' · ' + r.settle, stTxt(r)]),
+      });
+    }
+    box.innerHTML = '';
+    /* 集销面板与集采面板同卡格式：工具栏行 + 定高列表 + 分页（不再单独包一张卡） */
+    box.appendChild(UI.h('div', { class: 'my-toolbar', style: 'display:flex;align-items:center' },
+      UI.h('span', { class: 'hint' }, '集销订单由「采购商城认购确认成交」自动生成（MS 认购单 → SO 正式订单），生命周期：待履约 → 履约中 → 已完成'),
+      UI.h('button', { class: 'sm', style: 'margin-left:auto', onclick: xsExport }, '导出')));
+    box.appendChild(listBox);
+    box.appendChild(pagerBox);
+    renderPage();
+  }
+  Pages.renderXsOrders = renderXsOrders;   /* D20：运营端订单管理复用（传入平台管理员 → 只读） */
+  /* A6：操作归属校验——仅该货源的供应商可「开始履约」，仅买方归属钢厂可「确认收货」，其余只读 */
+  function xsActs(r, user, rerender) {
+    const btns = [UI.h('button', { class: 'sm', onclick: () => xsDetail(r) }, '详情')];
+    const c = user && user.company;
+    const compName = (c && c.companyName) || user && (user.companyName || user.company) || '';
+    const isSupplierSide = user && (user.roles || []).indexOf('SUPPLIER') >= 0 && compName === r.supplier;
+    const isBuyerSide = user && (user.roles || []).indexOf('STEEL_BUYER') >= 0 && compName === r.buyer;
+    if (r.state === 'pending') {
+      if (isSupplierSide) btns.push(UI.h('button', { class: 'sm primary', onclick: async () => { const okk = await Store.advanceOrder(r.id); UI.toast(okk ? '已开始履约' : '操作失败，请稍后重试', okk ? 'ok' : 'err'); rerender(); } }, '开始履约'));
+      else btns.push(UI.h('span', { class: 'hint' }, '待供应商开始履约'));
+    } else if (r.state === 'doing') {
+      if (isBuyerSide) btns.push(UI.h('button', { class: 'sm success', onclick: async () => { const okk = await Store.advanceOrder(r.id); UI.toast(okk ? '订单已完成' : '操作失败，请稍后重试', okk ? 'ok' : 'err'); rerender(); } }, '确认收货'));
+      else btns.push(UI.h('span', { class: 'hint' }, '待钢厂确认收货'));
+    }
+    return UI.h('span', { class: 'inline-flex' }, ...btns);
+  }
+  function xsDetail(r) {
+    UI.modal('集销订单详情 · ' + r.id, UI.h('div', {},
+      UI.kv([
+        ['订单号', r.id], ['关联认购单', r.oid], ['货源编号', r.srcId],
+        ['品种', r.name], ['港口', r.port],
+        ['数量', UI.fmtMoney(r.qty) + ' 湿吨'], ['单价', UI.fmtMoney(r.price) + ' 元/湿吨'],
+        ['总金额', UI.fmtMoney(r.amount) + ' 万元'],
+        ['下单方', r.buyer], ['供应商', r.supplier],
+        ['交货方式', r.delivery], ['结算方式', r.settle], ['提货地址', r.addr || '-'],
+        ['成交时间', r.at || '-'],
+      ])), [], { wide: true });
+  }
+  /* 订单管理页线路页签：集采订单（后端 /orders）/ 集销订单（SO 单据）；#/order?line=xs 直达集销页签 */
+  function lineTabs(container, listCard, xsBox, user) {
+    let line = (location.hash.match(/[?&]line=(\w+)/) || [])[1] === 'xs' ? 'xs' : 'collect';
+    function setLine(v) {
+      line = v;
+      container.replaceChildren(
+        UI.h('button', { class: 'sm' + (line === 'collect' ? ' primary' : ''), onclick: () => setLine('collect') }, '集采订单'),
+        UI.h('button', { class: 'sm' + (line === 'xs' ? ' primary' : ''), onclick: () => setLine('xs') }, '集销订单'));
+      if (listCard) listCard.style.display = line === 'collect' ? '' : 'none';
+      xsBox.style.display = line === 'xs' ? '' : 'none';
+      if (line === 'xs') renderXsOrders(user, xsBox);
+    }
+    setLine(line);
+  }
+
   /* -------- 订单 -------- */
   Pages.order = async function (page, user) {
     const isSteel = (user.roles || []).indexOf('STEEL_BUYER') >= 0;
@@ -34,18 +142,18 @@
     const selected = new Set();   // 勾选的订单 id（供导出）
     const rowCache = new Map();   // id -> 行数据
     let pageRows = [];            // 当前页行
-    const listCard = UI.h('div', { class: 'card' });
     const listBox = UI.h('div', { class: 'list-fixed' });   // 定高列表区（同运营端）：表头39px+10行，超出滚动
     const pagerBox = UI.h('div', {});
-    /* 标题面板仅标题；导出按钮置于数据面板顶部（同运营端布局） */
+    /* 线路页签（集采/集销）置于面板卡顶部，与集采列表/集销面板同一张卡（不单独占卡） */
+    const xsBox = UI.h('div', { style: 'display:none' });
+    /* 线路页签（集采/集销）置于面板卡顶部且两按钮紧邻排列 */
+    const lineBar = UI.h('div', { style: 'display:inline-flex;gap:8px;margin-bottom:10px' });
+    const collectBox = UI.h('div', {}, listBox, pagerBox);
     page.appendChild(UI.h('div', { class: 'card' },
       UI.h('div', { class: 'toolbar' },
         UI.h('h3', { style: 'margin:0;border:none;padding:0' }, '订单'))));
-    page.appendChild(listCard);
-    listCard.appendChild(UI.h('div', { class: 'toolbar' },
-      UI.h('button', { onclick: batchExport }, '导 出')));
-    listCard.appendChild(listBox);    // 定高列表区：纵向超出滚动，横向滚动条固定在分页行上方
-    listCard.appendChild(pagerBox);   // 分页条固定在面板右下角
+    page.appendChild(UI.h('div', { class: 'card' }, lineBar, collectBox, xsBox));
+    lineTabs(lineBar, collectBox, xsBox, user);
 
     async function load() {
       const d = await API.get('/orders' + API.qs({ page: pageNo, size: SIZE }));
@@ -134,12 +242,6 @@
       if (isSteel && r.status === 'PENDING_PICKUP' && r.myQty != null) {
         btns.push(UI.h('button', { class: 'sm primary', onclick: () => pickupPlanModal(r) },
           r.myPickupStatus === 'SUBMITTED' ? '修改提货计划' : '提货计划'));
-      }
-      if (isSteel && r.status === 'PENDING_CONTRACT') {
-        btns.push(UI.h('button', { class: 'sm primary', onclick: async () => {
-          await API.post('/orders/' + r.id + '/contract/generate');
-          UI.toast('合同已生成（新版本）', 'ok'); load();
-        } }, '生成合同'));
       }
       // 订单完成确认（履约中）：物流服务推送过轨迹后可点；各方确认齐备订单自动完成
       if (isSteel && r.status === 'PERFORMING') {
@@ -232,15 +334,24 @@
       let pageNo = 1;
       const SIZE = 10;
       const spotMap = await UI.spotPrices();   // 报价模式单价：品种→港口现货价
-      const listCard = UI.h('div', { class: 'card' });
       const listBox = UI.h('div', { class: 'list-fixed' });   // 定高列表区（同运营端）：表头39px+10行，超出滚动
       const pagerBox = UI.h('div', {});
+      const selSet = new Set();        // 勾选的订单 id（集采面板行前置方框）
+      let curRows = [];
+      const headCb = UI.h('input', { type: 'checkbox' });   // 表头全选本页
+      headCb.addEventListener('change', () => {
+        curRows.forEach((r) => { if (headCb.checked) selSet.add(r.id); else selSet.delete(r.id); });
+        listBox.querySelectorAll('tbody input[type=checkbox]').forEach((cb) => { cb.checked = headCb.checked; });
+      });
+      /* 线路页签（集采/集销）置于面板卡顶部且两按钮紧邻排列 */
+      const xsBox = UI.h('div', { style: 'display:none' });
+      const lineBar = UI.h('div', { style: 'display:inline-flex;gap:8px;margin-bottom:10px' });
+      const collectBox = UI.h('div', {}, listBox, pagerBox);
       page.appendChild(UI.h('div', { class: 'card' },
         UI.h('h3', { class: 'bar-title' }, '订单列表',
           UI.h('span', { class: 'hint', style: 'margin-left:auto' }, '点击「详情」查看订单明细'))));
-      page.appendChild(listCard);
-      listCard.appendChild(listBox);    // 定高列表区：纵向超出滚动，横向滚动条固定在分页行上方
-      listCard.appendChild(pagerBox);   // 分页条固定在面板右下角
+      page.appendChild(UI.h('div', { class: 'card' }, lineBar, collectBox, xsBox));
+      lineTabs(lineBar, collectBox, xsBox, user);
 
       function confirmBtn(r) {
         return UI.h('button', { class: 'sm success', onclick: async () => {
@@ -263,6 +374,12 @@
       }, '订单完成');
 
       const cols = () => [
+        { cls: 'sel-col', label: headCb, render: (r) => {
+            const cb = UI.h('input', { type: 'checkbox' });
+            if (selSet.has(r.id)) cb.checked = true;
+            cb.addEventListener('change', () => { if (cb.checked) selSet.add(r.id); else selSet.delete(r.id); });
+            return cb;
+          } },
         { key: 'order_no', label: '订单号' },
         { key: 'varietyName', label: '品种' },
         { key: 'grade', label: '品位(%)' },
@@ -288,8 +405,10 @@
 
       async function load() {
         const d = await API.get('/orders' + API.qs({ page: pageNo, size: SIZE }));
+        curRows = d.list || [];
         listBox.innerHTML = '';
         listBox.appendChild(UI.table(cols(), d.list, '暂无订单'));
+        headCb.checked = curRows.length > 0 && curRows.every((r) => selSet.has(r.id));
         pagerBox.innerHTML = '';
         UI.pager(pagerBox, pageNo, SIZE, d.total, (p) => { pageNo = p; load(); });
       }
@@ -339,7 +458,12 @@
       PENDING_DEPART: '待发运', IN_TRANSIT: '运输中',
       ARRIVED: '货物已到达', SIGNED: '货物已签收', CANCELLED: '已取消',
     };
-    const orders = (await API.get('/orders?size=100')).list || [];
+    const backendOrders = (await API.get('/orders?size=100')).list || [];
+    /* 集销订单（SO，Store 演示层）：并入「选择订单」下拉（与履约跟踪页一致），物流作业随 SO 生命周期执行 */
+    const xsList = (window.Store ? Store.xorders() : []).map((o) => ({
+      id: 'XSO:' + o.id, order_no: o.id, varietyName: '集销 · ' + (o.name || ''),
+    }));
+    const orders = backendOrders.concat(xsList);
     if (!orders.length) { page.appendChild(UI.h('div', { class: 'card' }, UI.h('div', { class: 'empty' }, '暂无订单'))); return; }
     const orderSel = UI.selectField(orders.map((o) => [o.id, o.order_no + '（' + (o.varietyName || '') + '）']), orders[0].id);
 
@@ -419,6 +543,15 @@
     await loadPlan(true);
 
     async function loadTrack(force) {
+      /* 集销订单（XSO:）：无独立运单体系，展示 SO 物流状态提示（作业随 SO 生命周期在订单管理联动） */
+      if (String(orderSel.value).indexOf('XSO:') === 0) {
+        const o = (window.Store ? Store.xorders() : []).find((x) => 'XSO:' + x.id === orderSel.value) || {};
+        const stTxt = { pending: '待履约（待发运）', doing: '履约中（运输中）', done: '已完成（已签收）' }[o.state] || o.state;
+        trackBody.replaceChildren(UI.h('div', { class: 'empty' },
+          '集销订单 ' + (o.id || '') + ' · ' + stTxt + ' · 运输作业随 SO 生命周期执行（供应商「创建运单 · 开始运输」/ 钢厂「确认签收」），节点同步至履约跟踪'));
+        lastTrackSig = null;
+        return;
+      }
       let d0 = null;
       try {
         d0 = await API.get('/orders/' + orderSel.value + '/tracking');
@@ -442,6 +575,15 @@
     /* 钢厂端：物流节点跟踪——全部运单节点合并为一条倒序时间线（不标注运输方式） */
     async function loadMerged(force) {
       if (!trackAllBody) return;
+      /* 集销订单（XSO:）：无独立运单体系，展示 SO 物流状态提示 */
+      if (String(orderSel.value).indexOf('XSO:') === 0) {
+        const o = (window.Store ? Store.xorders() : []).find((x) => 'XSO:' + x.id === orderSel.value) || {};
+        const stTxt = { pending: '待履约（待发运）', doing: '履约中（运输中）', done: '已完成（已签收）' }[o.state] || o.state;
+        trackAllBody.replaceChildren(UI.h('div', { class: 'empty' },
+          '集销订单 ' + (o.id || '') + ' · ' + stTxt + ' · 运输作业随 SO 生命周期执行，节点同步至履约跟踪'));
+        lastMergedSig = null;
+        return;
+      }
       let wbs = [];
       try {
         wbs = ((await API.get('/orders/' + orderSel.value + '/tracking')).list) || [];
@@ -538,6 +680,24 @@
 
     async function loadPlan(force) {
       const oid = orderSel.value;
+      /* 集销订单：无独立物流方案，展示 SO 状态与作业提示 */
+      if (String(oid).indexOf('XSO:') === 0) {
+        const o = (window.Store ? Store.xorders() : []).find((x) => 'XSO:' + x.id === oid) || {};
+        const stTxt = { pending: '待履约（待发运）', doing: '履约中（运输中）', done: '已完成（已签收）' }[o.state] || o.state;
+        const kv = UI.kv([
+          ['订单号', o.id], ['关联认购单', o.oid], ['品种', o.name], ['港口', o.port],
+          ['数量', UI.fmtMoney(o.qty) + ' 湿吨'], ['交货 / 结算', (o.delivery || '') + ' · ' + (o.settle || '')],
+          ['物流状态', stTxt],
+        ]);
+        if (body) body.replaceChildren(UI.h('div', { style: 'padding-top:12px' },
+          UI.h('div', { class: 'hint', style: 'margin-bottom:8px' },
+            '集销订单无独立运输方案：物流作业随 SO 生命周期执行（供应商「创建运单 · 开始运输」/ 钢厂「确认签收」，入口在订单管理页）'),
+          kv));
+        if (planInfo) planInfo.replaceChildren(UI.h('div', { class: 'wb-head-item', style: 'width:100%' },
+          UI.h('span', { class: 'wb-k' }, '集销订单'), UI.h('b', { class: 'wb-v' }, (o.id || '') + ' · ' + stTxt)));
+        lastPlanSig = null;
+        return;
+      }
       let plan = null;
       try {
         plan = await API.get('/orders/' + oid + '/logistics-plan');
@@ -623,7 +783,11 @@
   Pages.track = async function (page, user) {
     const isSteel = (user.roles || []).indexOf('STEEL_BUYER') >= 0;
     const isSupplier = (user.roles || []).indexOf('SUPPLIER') >= 0;
-    const orders = (await API.get('/orders?size=100')).list || [];
+    /* 集销订单（SO，Store 演示层）并入选择器：五阶段视图 + 节点台账按 SO 生命周期渲染 */
+    const xsList = (window.Store ? Store.xorders() : []).map((o) => ({
+      id: 'XSO:' + o.id, order_no: o.id + '（集销）', varietyName: o.name || '', xs: o,
+    }));
+    const orders = ((await API.get('/orders?size=100')).list || []).concat(xsList);
     if (!orders.length) { page.appendChild(UI.h('div', { class: 'card' }, UI.h('div', { class: 'empty' }, '暂无订单'))); return; }
     const orderSel = UI.selectField(orders.map((o) => [o.id, o.order_no + '（' + (o.varietyName || '') + '）']), orders[0].id);
     const stageBox = UI.h('div', { class: 'flow-steps' });
@@ -668,9 +832,55 @@
     orderSel.addEventListener('change', load);
     await load();
 
+    /* 集销订单（SO）：复用五阶段视图（提货计划按认购约定不适用），节点台账 = 成交/履约/归档 */
+    function renderXsTrack(o) {
+      const doing = o.state !== 'pending';
+      const done = o.state === 'done';
+      const stages = [
+        ['订单生成', true, o.at || '—'],
+        ['双方确认', true, '认购单 ' + o.oid + ' 双向确认成交'],
+        ['提货计划', true, '按认购约定交付（不适用）'],
+        ['运输交付', doing, doing ? '供应商已开始履约' : '待供应商开始履约'],
+        ['验收归档', done, done ? '钢厂确认收货，订单完成' : '待钢厂确认收货'],
+      ];
+      stageBox.innerHTML = '';
+      let curFound = false;
+      stages.forEach(([name, isDone, note], i) => {
+        if (i) stageBox.appendChild(UI.h('span', { class: 'flow-arrow' }, '→'));
+        const active = !isDone && !curFound;
+        if (active) curFound = true;
+        stageBox.appendChild(UI.h('div', {
+          class: 'flow-step' + (active ? ' active' : '') + (isDone ? ' done' : ''),
+        },
+          UI.h('span', { class: 'flow-circle flow-num' }, isDone ? '✓' : String(i + 1)),
+          UI.h('div', { class: 'flow-name' }, name),
+          UI.h('div', { class: 'flow-time' }, note)));
+      });
+      traceBox.innerHTML = '';
+      const nodes = [[o.at || '—', '采购商城', '认购单 ' + o.oid + ' 双向确认成交，集销订单 ' + o.id + ' 生成。']];
+      if (doing) nodes.push([o.at || '—', '供给池', '供应商开始履约，进入运输交付。']);
+      if (done) nodes.push([o.at || '—', '订单管理', '钢厂确认收货，验收归档完成。']);
+      nodes.forEach(([t, loc, txt], i) => {
+        traceBox.appendChild(UI.h('div', { class: 'trace-item' + (i === nodes.length - 1 ? ' latest' : '') },
+          UI.h('div', { class: 'trace-time' }, t),
+          UI.h('div', { class: 'trace-rail' },
+            UI.h('span', { class: 'trace-dot' }),
+            i < nodes.length - 1 ? UI.h('span', { class: 'trace-seg' }) : null),
+          UI.h('div', { class: 'trace-desc' },
+            UI.h('span', { class: 'trace-loc' }, '【' + loc + '】'), txt)));
+      });
+      chips.innerHTML = '';
+      if (isSupplier) wbBody.innerHTML = '';
+    }
+
     async function load() {
       const oid = orderSel.value;
       const order = orders.find((o) => String(o.id) === String(oid)) || {};
+      if (order.xs) {   /* 集销订单：SO 生命周期视图，不走后端履约接口 */
+        renderXsTrack(order.xs);
+        if (isSupplier) wbBody.innerHTML = '';
+        return;
+      }
       if (!isSupplier) {
         /* 钢厂端：五阶段进度 + 全链信息表（一次取数，物流/交付/结算全部覆盖） */
         const [t, f] = await Promise.all([

@@ -37,10 +37,12 @@ def hash_password(plain: str) -> str:
     return bcrypt.hashpw(plain.encode('utf-8'), bcrypt.gensalt(rounds=10)).decode('ascii')
 
 
-def verify_password(plain: str, hashed: str) -> bool:
+def verify_password(plain, hashed) -> bool:
     import bcrypt
     try:
-        return bcrypt.checkpw(plain.encode('utf-8'), hashed.encode('ascii'))
+        # R8：入参强转字符串（非 str 入参如 int 打到 bcrypt 会 TypeError 500 → 统一按不匹配处理）
+        return bcrypt.checkpw(str(plain if plain is not None else '').encode('utf-8'),
+                              str(hashed or '').encode('ascii'))
     except ValueError:
         return False
 
@@ -97,11 +99,12 @@ class Ctx:
 
 
 MENUS = {
-    ROLE_STEEL: ['overview', 'demand', 'price', 'inquiry', 'order',
+    ROLE_STEEL: ['overview', 'demand', 'mall', 'inquiry', 'order',
                  'logistics', 'track', 'profile'],
-    ROLE_SUPPLIER: ['overview', 'inquiry', 'demand_group_sup', 'order',
+    ROLE_SUPPLIER: ['overview', 'sale_publish', 'sale_source', 'sale_response',
+                    'inquiry', 'demand_group_sup', 'order',
                     'logistics', 'track', 'profile'],
-    'PLAT_ADMIN': ['dashboard', 'admin_companies', 'demand_pool', 'quote_inquiry', 'quote_history',
+    'PLAT_ADMIN': ['dashboard', 'admin_companies', 'xsale_center', 'demand_pool', 'quote_inquiry', 'quote_history',
                    'order_admin', 'logistics_dispatch', 'base_data',
                    'alerts', 'dict', 'logs'],
 }
@@ -127,6 +130,11 @@ def build_ctx(conn):
     user = q1(conn, "SELECT * FROM sys_user WHERE id=%s AND is_deleted=0", (payload['uid'],))
     if not user or user['status'] != 'ENABLED':
         raise ApiError(40101, '账号不可用或已禁用', http=401)
+    # R8 令牌撤销：密码版本（password_changed_at 微秒时间戳，同秒内连续改密也可区分）不匹配即失效——
+    # 自助改密/管理员重置后，全部存量 token 立即作废，无需等待 8h 过期
+    pv = int(user['password_changed_at'].timestamp() * 1e6) if user['password_changed_at'] else 0
+    if int(payload.get('pv') or 0) != pv:
+        raise ApiError(40101, '登录态已失效，请重新登录', http=401)
     company = None
     if user['company_id']:
         company = q1(conn, "SELECT * FROM ent_company WHERE id=%s AND is_deleted=0", (user['company_id'],))
@@ -187,6 +195,7 @@ def issue_token(user, company, roles):
         'uid': user['id'],
         'cid': company['id'] if company else None,
         'roles': roles,
+        'pv': int(user['password_changed_at'].timestamp() * 1e6) if user.get('password_changed_at') else 0,
         'iat': int(time.time()),
         'exp': int(time.time()) + JWT_TTL_SECONDS,
         'jti': uuid.uuid4().hex,

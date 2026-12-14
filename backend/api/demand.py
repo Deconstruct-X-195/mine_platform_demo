@@ -18,6 +18,8 @@ from . import bp
 def _save_items(conn, demand_id, items, user_id):
     execute(conn, "DELETE FROM biz_demand_item WHERE demand_id=%s", (demand_id,))
     for it in items:
+        if not isinstance(it, dict):
+            raise ApiError(40001, '明细格式错误')
         require_fields(it, 'varietyId', 'grade', 'quantity')
         v = q1(conn, "SELECT id FROM base_variety WHERE id=%s AND is_deleted=0", (it['varietyId'],))
         if not v:
@@ -25,13 +27,18 @@ def _save_items(conn, demand_id, items, user_id):
         qty = _num(it['quantity'], 'quantity')
         if qty <= 0:
             raise ApiError(40001, '数量必须大于0')
+        if qty > 10 ** 15:
+            raise ApiError(40001, '数量超出上限（≤1e15 吨）')
+        gr = _num(it['grade'], 'grade')
+        if not (0 < gr <= 99.99):
+            raise ApiError(40001, '品位超出合法范围（0-99.99）')
         rate = _num(it.get('moreLessRate') or 5, 'moreLessRate')
         ct, cy, cv = _cycle(it)
         execute(conn, """
             INSERT INTO biz_demand_item (demand_id, variety_id, grade, quantity, more_less_rate,
                                          cycle_type, cycle_year, cycle_value, created_by)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-            """, (demand_id, it['varietyId'], _num(it['grade'], 'grade'), qty, rate,
+            """, (demand_id, it['varietyId'], gr, qty, rate,
                   ct, cy, cv, user_id))
 
 
@@ -136,6 +143,13 @@ def update_demand(did):
     st = row['status']
     if st not in ('DRAFT', 'WITHDRAWN', 'SUBMITTED', 'PENDING_DELETE'):
         raise ApiError(40901, '需求单当前状态为 %s，不可更改' % st)
+    # R7 引用完整性：已被询价引用的需求不可直接编辑重建明细（明细为硬删重建，
+    # 重建会使询价单 demand_item_id 悬空、锁定量/成交回填失联），与撤回同口径拦截
+    ref = q1(g.conn, "SELECT id FROM biz_inquiry WHERE demand_id=%s AND is_deleted=0 LIMIT 1", (did,))
+    if ref:
+        raise ApiError(40901, '需求已被询价引用，不可直接编辑，请先删除关联询价单或走变更申请')
+    if st in ('SUBMITTED', 'PENDING_DELETE') and not (p.get('items') or []):
+        raise ApiError(40001, '已提交需求单编辑必须至少保留一条明细')
     reason = None
     if st in ('SUBMITTED', 'PENDING_DELETE'):
         # 已提交内容需填写更改理由：保存后转"待提交"，重新提交后推送运营端
@@ -380,6 +394,10 @@ def create_change_request(did):
             raise ApiError(40901, '该需求已进入询价流程，不可提交变更申请')
     elif row['status'] not in ('SUBMITTED', 'TO_INQUIRY', 'AGGREGATED'):
         raise ApiError(40901, '仅已提交/待询价/已归集（未进入询价）的需求单可提交变更申请')
+    # R7 引用完整性：非归集锁定路径下，已被询价引用（含草稿）的需求变更会重建明细造成悬挂，先删询价
+    ref = q1(g.conn, "SELECT id FROM biz_inquiry WHERE demand_id=%s AND is_deleted=0 LIMIT 1", (did,))
+    if ref:
+        raise ApiError(40901, '需求已被询价引用，不可提交变更申请，请先删除关联询价单')
     p = get_params()
     reason = (p.get('changeReason') or '').strip()
     if not reason:

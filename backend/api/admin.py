@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from flask import g, request
 
-from ..common import (ApiError, doc_no, get_params, json_payload, ok, op_log,
+from ..common import (ApiError, decimal_field, doc_no, get_params, json_payload, ok, op_log,
                       page_args, page_data, parse_date, parse_datetime,
                       require_fields, send_msg, validate_credit_code,
                       validate_password, validate_phone)
@@ -185,11 +185,48 @@ def reset_company_password(cid):
     users = qall(g.conn, "SELECT id FROM sys_user WHERE company_id=%s AND is_deleted=0", (cid,))
     if not users:
         raise ApiError(40401, '该企业暂无账号')
-    execute(g.conn, "UPDATE sys_user SET password_hash=%s WHERE company_id=%s AND is_deleted=0",
+    # R8 隐患修复：可选 username 精准重置单账号（缺省保持整企业重置，兼容既有前端）
+    username = (p.get('username') or '').strip()
+    if username:
+        u = q1(g.conn, "SELECT id, username FROM sys_user WHERE company_id=%s AND username=%s "
+                "AND is_deleted=0", (cid, username))
+        if not u:
+            raise ApiError(40401, '该企业无此账号：%s' % username)
+        execute(g.conn, "UPDATE sys_user SET password_hash=%s, password_changed_at=now() WHERE id=%s",
+                (hash_password(p['password']), u['id']))
+        op_log(g.conn, g.ctx, 'sys_user', u['id'], 'RESET_PASSWORD', None,
+               {'company': row['company_name'], 'account': username})
+        return ok({'reset': 1, 'account': username})
+    execute(g.conn, "UPDATE sys_user SET password_hash=%s, password_changed_at=now() "
+            "WHERE company_id=%s AND is_deleted=0",
             (hash_password(p['password']), cid))
     op_log(g.conn, g.ctx, 'sys_user', cid, 'RESET_PASSWORD', None,
            {'company': row['company_name'], 'accounts': len(users)})
     return ok({'reset': len(users)})
+
+
+@bp.put('/admin/users/<int:uid>/status')
+@plat_required
+def toggle_user(uid):
+    """单用户账号启停（R8 隐患修复：离职员工可单账号停用，无需整企业重置/停用）。
+
+    防呆：不可停用自己；平台管理员账号不可停用（避免锁死运营端）。
+    build_ctx 每请求实时校验 user.status，停用后存量 token 即刻 401。"""
+    p = get_params()
+    require_fields(p, 'status')
+    if p['status'] not in ('ENABLED', 'DISABLED'):
+        raise ApiError(40001, 'status 仅支持 ENABLED/DISABLED')
+    row = q1(g.conn, "SELECT id, username, roles FROM sys_user WHERE id=%s AND is_deleted=0", (uid,))
+    if not row:
+        raise ApiError(40401, '账号不存在')
+    if uid == g.ctx.user['id']:
+        raise ApiError(40001, '不能停用当前登录的管理员账号')
+    if 'PLAT_ADMIN' in (row['roles'] or ''):
+        raise ApiError(40001, '平台管理员账号不可停用')
+    execute(g.conn, "UPDATE sys_user SET status=%s WHERE id=%s", (p['status'], uid))
+    op_log(g.conn, g.ctx, 'sys_user', uid, 'SET STATUS', None,
+           {'username': row['username'], 'status': p['status']})
+    return ok({'status': p['status']})
 
 
 @bp.put('/admin/companies/<int:cid>/audit')
@@ -1383,101 +1420,6 @@ def platform_quote_return(iid):
     return ok({'revealed': revealed_now, 'quoteCount': n_quotes})
 
 
-# ---------- 合同管理：扫描件核验与台账 ----------
-@bp.get('/admin/contracts')
-@plat_required
-def platform_contract_list():
-    """合同列表（汇集各端上传的扫描件，含平台核验状态与关联运单数）。"""
-    params = get_params()
-    page, size = page_args(params)
-    where = "WHERE c.is_deleted=0"
-    args = []
-    ps = params.get('platStatus')
-    if ps == 'NONE':
-        where += " AND c.plat_status IS NULL"
-    elif ps:
-        where += " AND c.plat_status=%s"
-        args.append(ps)
-    if params.get('status'):
-        where += " AND c.status=%s"
-        args.append(params['status'])
-    total = q1(g.conn, 'SELECT count(*) AS c FROM biz_contract c ' + where, args)['c']
-    rows = qall(g.conn, """
-        SELECT c.id, c.contract_no AS "contractNo", c.order_id AS "orderId", o.order_no AS "orderNo",
-               b.company_name AS "buyerName", s.company_name AS "supplierName",
-               c.version, c.signature_type AS "signatureType",
-               c.file_url AS "fileUrl", c.file_hash AS "fileHash",
-               c.buyer_file_url AS "buyerFileUrl", c.buyer_sign_at AS "buyerSignAt",
-               c.supplier_file_url AS "supplierFileUrl", c.supplier_sign_at AS "supplierSignAt",
-               c.status, c.plat_status AS "platStatus", c.plat_remark AS "platRemark",
-               c.plat_confirm_at AS "platConfirmAt", c.created_at AS "createdAt",
-               (SELECT count(*) FROM biz_waybill w WHERE w.order_id=c.order_id AND w.is_deleted=0) AS "waybillCount"
-        FROM biz_contract c
-        JOIN biz_order o ON o.id=c.order_id
-        JOIN ent_company b ON b.id=o.buyer_id
-        JOIN ent_company s ON s.id=o.supplier_id
-        %s ORDER BY c.id DESC LIMIT %%s OFFSET %%s
-        """ % where, args + [size, (page - 1) * size])
-    return ok(page_data(rows, total, page, size))
-
-
-@bp.put('/admin/contracts/<int:cid>/verify')
-@plat_required
-def platform_contract_verify(cid):
-    """合同归集：双方签署件齐备后，approve → 合同生效并入台账；否则退回上传方（附原因）。"""
-    p = get_params()
-    require_fields(p, 'approve')
-    row = q1(g.conn, """
-        SELECT c.*, o.order_no, o.buyer_id, o.supplier_id
-        FROM biz_contract c JOIN biz_order o ON o.id=c.order_id
-        WHERE c.id=%s AND c.is_deleted=0
-        """, (cid,))
-    if not row:
-        raise ApiError(40401, '合同不存在')
-    if row['plat_status'] != 'PENDING':
-        raise ApiError(40901, '合同平台核验状态为 %s，不可核验' % (row['plat_status'] or '无'))
-    if row['status'] != 'PENDING_SUPPLIER':
-        raise ApiError(40901, '合同状态为 %s，不可核验' % row['status'])
-    if not row.get('buyer_file_url') or not row.get('supplier_file_url'):
-        raise ApiError(40901, '需方与供方合同扫描件未齐备，暂不可归集')
-    approve = str(p['approve']).strip().upper()
-    if approve in ('TRUE', '1'):
-        transition(g.conn, g.ctx, 'biz_contract', '合同', 'biz_contract', cid, 'EFFECTIVE',
-                   node_biz_type='ORDER', node_code='CONTRACT_EFFECTIVE', node_biz_id=row['order_id'])
-        ostatus = q1(g.conn, "SELECT status FROM biz_order WHERE id=%s", (row['order_id'],))['status']
-        if ostatus == 'PENDING_EFFECT':
-            transition(g.conn, g.ctx, 'biz_order', '订单', 'biz_order', row['order_id'], 'PERFORMING',
-                       node_biz_type='ORDER', node_code='CONTRACT_EFFECTIVE')
-        execute(g.conn, """
-            UPDATE biz_contract SET plat_status='CONFIRMED', plat_confirm_by=%s, plat_confirm_at=now(),
-                updated_by=%s, updated_at=now() WHERE id=%s
-            """, (g.ctx.user['id'], g.ctx.user['id'], cid))
-        text = '订单 %s 合同 %s 签署件已完成平台归集，合同已生效。' % (row['order_no'], row['contract_no'])
-        send_msg(g.conn, row['buyer_id'], '合同已归集生效', text, 'CONTRACT', cid)
-        send_msg(g.conn, row['supplier_id'], '合同已归集生效', text, 'CONTRACT', cid)
-        op_log(g.conn, g.ctx, 'biz_contract', cid, 'CONSOLIDATE', None, {'result': 'CONFIRMED'})
-        return ok({'id': cid, 'platStatus': 'CONFIRMED', 'status': 'EFFECTIVE'})
-    # 退回：区分退回需方 / 退回供方
-    if approve not in ('BUYER', 'SUPPLIER'):
-        raise ApiError(40001, '归集结论不合法，请选择归集完成/退回需方/退回供方')
-    remark = (p.get('remark') or '').strip()
-    if not remark:
-        raise ApiError(40001, '退回必须填写原因')
-    to_company = row['buyer_id'] if approve == 'BUYER' else row['supplier_id']
-    to_label = '需方' if approve == 'BUYER' else '供方'
-    execute(g.conn, """
-        UPDATE biz_contract SET plat_status='RETURNED', plat_remark=%s, updated_by=%s, updated_at=now()
-        WHERE id=%s
-        """, (remark, g.ctx.user['id'], cid))
-    send_msg(g.conn, to_company, '合同扫描件被退回',
-             '合同 %s 扫描件未通过平台核验（退回%s），原因：%s，请重新上传。'
-             % (row['contract_no'], to_label, remark), 'CONTRACT', cid,
-             need_action=True)
-    op_log(g.conn, g.ctx, 'biz_contract', cid, 'RETURN(%s)' % to_label, None,
-           {'remark': remark, 'to': approve})
-    return ok({'id': cid, 'platStatus': 'RETURNED', 'returnTo': approve})
-
-
 # ---------- 运输调度：数据统计分析 ----------
 @bp.get('/admin/logistics-stats')
 @plat_required
@@ -2434,75 +2376,6 @@ def platform_waybill_ops():
     return ok(page_data(rows, total, page, size))
 
 
-# ---------- 对账结算：只读统计 ----------
-@bp.get('/admin/settlement-stats')
-@plat_required
-def platform_settlement_stats():
-    """结算统计看板数据（只读聚合）。"""
-    t = q1(g.conn, """
-        SELECT count(*) AS total,
-               coalesce(sum(CASE WHEN status IN ('CONFIRMED','COMPLETED') THEN total_amount END),0) AS confirmed_amount,
-               count(*) FILTER (WHERE status LIKE 'PENDING%%') AS pending_count,
-               coalesce(sum(total_amount),0) AS settle_amount
-        FROM biz_settlement WHERE is_deleted=0
-        """)
-    paid = q1(g.conn, """
-        SELECT coalesce(sum(p.amount),0) AS paid FROM biz_payment p
-        JOIN biz_settlement s ON s.id=p.settlement_id
-        WHERE p.is_deleted=0 AND s.is_deleted=0
-        """)
-    return ok({
-        'total': t['total'],
-        'confirmedAmount': t['confirmed_amount'],
-        'pendingCount': t['pending_count'],
-        'settleAmount': t['settle_amount'],
-        'paidAmount': paid['paid'],
-    })
-
-
-@bp.get('/admin/settlements')
-@plat_required
-def platform_settlement_list():
-    """结算单列表（只读）：含双方企业、金额、确认进度与付款进度。"""
-    params = get_params()
-    page, size = page_args(params)
-    where = "WHERE st.is_deleted=0"
-    args = []
-    if params.get('status'):
-        where += " AND st.status=%s"
-        args.append(params['status'])
-    total = q1(g.conn, 'SELECT count(*) AS c FROM biz_settlement st ' + where, args)['c']
-    rows = qall(g.conn, """
-        SELECT st.id, st.settle_no AS "settleNo", st.order_id AS "orderId", o.order_no AS "orderNo",
-               b.company_name AS "buyerName", s.company_name AS "supplierName",
-               st.settle_qty AS "settleQty", st.unit_price AS "unitPrice",
-               st.adjust_amount AS "adjustAmount", st.deduct_amount AS "deductAmount",
-               st.total_amount AS "totalAmount", st.status,
-               st.supplier_confirm_at AS "supplierConfirmAt", st.buyer_confirm_at AS "buyerConfirmAt",
-               (SELECT coalesce(sum(p.amount),0) FROM biz_payment p
-                WHERE p.settlement_id=st.id AND p.is_deleted=0) AS "paidAmount",
-               st.created_at AS "createdAt"
-        FROM biz_settlement st
-        JOIN biz_order o ON o.id=st.order_id
-        JOIN ent_company b ON b.id=o.buyer_id
-        JOIN ent_company s ON s.id=o.supplier_id
-        %s ORDER BY st.id DESC LIMIT %%s OFFSET %%s
-        """ % where, args + [size, (page - 1) * size])
-    return ok(page_data(rows, total, page, size))
-
-
-@bp.get('/admin/settlements/<int:sid>/payments')
-@plat_required
-def platform_settlement_payments(sid):
-    """结算单付款记录（只读）。"""
-    rows = qall(g.conn, """
-        SELECT p.id, p.payment_no AS "paymentNo", p.amount, p.pay_date AS "payDate",
-               p.pay_desc AS "payDesc", p.file_url AS "fileUrl"
-        FROM biz_payment p WHERE p.settlement_id=%s AND p.is_deleted=0 ORDER BY p.id DESC
-        """, (sid,))
-    return ok({'list': rows})
-
-
 # ---------- 品种与基准价维护 ----------
 
 @bp.post('/admin/varieties')
@@ -2549,6 +2422,7 @@ def save_base_price():
     """基准价录入：同品种同日仅一条有效（重复录入视为修改，留痕）。"""
     p = get_params()
     require_fields(p, 'varietyId', 'priceDate', 'price')
+    price = decimal_field(p, 'price', max_val=10 ** 16)
     v = q1(g.conn, "SELECT * FROM base_variety WHERE id=%s AND is_deleted=0", (p['varietyId'],))
     if not v:
         raise ApiError(40401, '品种不存在')
@@ -2558,7 +2432,7 @@ def save_base_price():
         execute(g.conn, """
             UPDATE base_price SET price=%s, price_basis=%s, source_desc=%s, remark=%s,
                    updated_by=%s, updated_at=now() WHERE id=%s
-            """, (p['price'], p.get('priceBasis') or 'WET', p.get('sourceDesc'), p.get('remark'),
+            """, (price, p.get('priceBasis') or 'WET', p.get('sourceDesc'), p.get('remark'),
                   g.ctx.user['id'], old['id']))
         op_log(g.conn, g.ctx, 'base_price', old['id'], 'UPDATE',
                json_payload(old), {'price': p['price'], 'priceBasis': p.get('priceBasis')})
@@ -2566,7 +2440,7 @@ def save_base_price():
     pid = execute(g.conn, """
         INSERT INTO base_price (variety_id, price_date, price, price_basis, source_desc, remark, created_by, updated_by)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id
-        """, (p['varietyId'], p['priceDate'], p['price'], p.get('priceBasis') or 'WET',
+        """, (p['varietyId'], p['priceDate'], price, p.get('priceBasis') or 'WET',
               p.get('sourceDesc'), p.get('remark'), g.ctx.user['id'], g.ctx.user['id']), returning_id=True)
     op_log(g.conn, g.ctx, 'base_price', pid, 'CREATE', None, p)
     return ok({'id': pid, 'updated': False})
@@ -2625,8 +2499,8 @@ def dashboard_charts():
 def doc_overview():
     """单据总览（FR-10-03）：各单据状态分布。"""
     tables = [('biz_demand', '需求单'), ('biz_inquiry', '询价单'), ('biz_quote', '报价单'),
-              ('biz_order', '订单'), ('biz_contract', '合同'), ('biz_waybill', '运单'),
-              ('biz_settlement', '结算单'), ('biz_alert', '预警')]
+              ('biz_order', '订单'), ('biz_waybill', '运单'),
+              ('biz_alert', '预警')]
     out = {}
     for t, label in tables:
         rows = qall(g.conn, "SELECT status, count(*) AS c FROM %s WHERE is_deleted=0 GROUP BY status" % t)

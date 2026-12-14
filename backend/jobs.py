@@ -170,3 +170,58 @@ def run_loop():
         except Exception:
             traceback.print_exc()
         time.sleep(interval)
+
+
+# ==================== 集销认购超时释放（独立 60s 节拍，R1/R2 落库配套） ====================
+
+def _xsale_sweep_once():
+    """pending 且过期的集销认购单 → timeout 并释放预占额度（写动态）。
+
+    状态迁移单语句条件更新（WHERE state='pending'）防重复释放，
+    与请求事务行级锁互斥；原 3600s 小时级 loop 职责不变。"""
+    n = 0
+    with with_db() as conn:
+        rows = qall(conn, """
+            SELECT s.id, s.subscribe_no, s.source_id, s.qty, s.source_no
+            FROM biz_xsale_subscribe s
+            WHERE s.is_deleted=0 AND s.state='pending'
+              AND s.deadline IS NOT NULL AND s.deadline < now()
+        """)
+        for r in rows:
+            m = execute(conn, """
+                UPDATE biz_xsale_subscribe SET state='timeout', updated_at=now()
+                WHERE id=%s AND state='pending'
+            """, (r['id'],))
+            if not m:
+                continue
+            execute(conn, """
+                UPDATE biz_xsale_source SET reserved=GREATEST(reserved-%s, 0), updated_at=now()
+                WHERE id=%s
+            """, (r['qty'] / 10000.0, r['source_id']))
+            execute(conn, 'INSERT INTO biz_xsale_feed (content) VALUES (%s)',
+                    (r['source_no'] + ' 认购单 ' + r['subscribe_no'] + ' 超时未确认，额度自动释放',))
+            n += 1
+    return n
+
+
+def run_xsale_sweep_loop():
+    """集销超时 sweep 循环（Web 进程 daemon 线程；MINE_XSALE_SWEEP_INTERVAL 秒可配，默认 60）。
+
+    线程随 create_app 启动，先于 run.py 的 init_schema——先等待集销表就绪再进入循环。"""
+    interval = int(os.environ.get('MINE_XSALE_SWEEP_INTERVAL', 60))
+    for _ in range(120):
+        try:
+            with with_db() as conn:
+                if q1(conn, "SELECT to_regclass('public.biz_xsale_subscribe') AS t")['t']:
+                    break
+        except Exception:
+            traceback.print_exc()
+        time.sleep(5)
+    while True:
+        try:
+            n = _xsale_sweep_once()
+            if n:
+                print('[mine-jobs] xsale timeout release=%s' % n)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(interval)

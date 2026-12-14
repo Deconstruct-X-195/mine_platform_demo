@@ -854,6 +854,15 @@ def fail_inquiry(iid):
     execute(g.conn, """
         UPDATE biz_demand_item SET inquired_qty = GREATEST(inquired_qty - %s, 0), updated_at=now() WHERE id=%s
         """, (row['quantity'], row['demand_item_id']))
+    # R7 生命周期：流标释放后需求无其他在途询价时回退「已提交」，避免卡死在询价中
+    # （归集与变更申请仅接受 SUBMITTED/TO_INQUIRY/AGGREGATED，INQUIRING 无出路口）
+    active = q1(g.conn, """
+        SELECT count(*) AS c FROM biz_inquiry
+        WHERE is_deleted=0 AND id<>%s AND demand_id=%s AND status IN ('DRAFT','SENT','QUOTING')
+        """, (iid, row['demand_id']))['c']
+    drow = q1(g.conn, "SELECT id, status FROM biz_demand WHERE id=%s", (row['demand_id'],))
+    if not active and drow and drow['status'] == 'INQUIRING':
+        transition(g.conn, g.ctx, 'biz_demand', '需求单', 'biz_demand', row['demand_id'], 'SUBMITTED')
     for inv in qall(g.conn, "SELECT supplier_id FROM biz_inquiry_invite WHERE inquiry_id=%s AND is_deleted=0", (iid,)):
         send_msg(g.conn, inv['supplier_id'], '询价已流标',
                  '询价单 %s 已流标：%s' % (row['inquiry_no'], p['reason']), 'INQUIRY', iid)

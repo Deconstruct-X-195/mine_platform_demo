@@ -431,3 +431,89 @@ CREATE TABLE sys_file (
   created_at TIMESTAMP NOT NULL DEFAULT now(), created_by BIGINT, is_deleted SMALLINT DEFAULT 0,
   CONSTRAINT uk_file_id UNIQUE (file_id)
 );
+
+-- 集销业务四表（R1/R2 落库：集销货源/认购单/集销订单/动态流）
+CREATE TABLE biz_xsale_source (
+  id BIGSERIAL PRIMARY KEY,
+  source_no VARCHAR(32) NOT NULL,           -- 演示单号 XS-MMDD-NNN
+  company_id BIGINT NOT NULL,               -- 供应商归属企业（归属/权限校验依据）
+  owner_name VARCHAR(100) NOT NULL,         -- 展示名（演示口径冗余企业展示名）
+  grade VARCHAR(4), badge VARCHAR(32),
+  name VARCHAR(100) NOT NULL, origin VARCHAR(100), status VARCHAR(32), st VARCHAR(16),
+  fe VARCHAR(16), sio2 VARCHAR(16), al2o3 VARCHAR(16), p VARCHAR(16),
+  s VARCHAR(16), moisture VARCHAR(16), other_ind VARCHAR(200), blend VARCHAR(4),
+  price NUMERIC(18,2) NOT NULL,             -- 元/湿吨
+  total NUMERIC(18,3) NOT NULL,             -- 可售总量（万湿吨）
+  locked NUMERIC(18,3) NOT NULL DEFAULT 0,  -- 已锁定（万湿吨）
+  reserved NUMERIC(18,3) NOT NULL DEFAULT 0,-- 认购预占（万湿吨）
+  mode VARCHAR(32), port VARCHAR(50), lead VARCHAR(32),
+  pool BOOLEAN NOT NULL DEFAULT FALSE, report BOOLEAN NOT NULL DEFAULT FALSE,
+  report_text VARCHAR(100), split VARCHAR(4),
+  min_lot INT NOT NULL DEFAULT 1000, max_lot INT NOT NULL DEFAULT 10000,  -- 湿吨
+  basis VARCHAR(100), delivery VARCHAR(100), place VARCHAR(200),
+  audit VARCHAR(16) NOT NULL DEFAULT 'pending',   -- pending/approved/rejected
+  shelf VARCHAR(4) NOT NULL DEFAULT 'off',        -- on/off
+  pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  pool_state VARCHAR(10) NOT NULL DEFAULT '',     -- 在售/推荐中/已暂停/待撤池/''(已移出)
+  pool_at VARCHAR(20), reject_reason VARCHAR(200),
+  was_rejected BOOLEAN NOT NULL DEFAULT FALSE,
+  edit_req BOOLEAN NOT NULL DEFAULT FALSE, off_req BOOLEAN NOT NULL DEFAULT FALSE,
+  pending_edit JSONB, off_reason VARCHAR(200),
+  submitted_at VARCHAR(20),
+  ref_lo NUMERIC(18,2), ref_hi NUMERIC(18,2), median NUMERIC(18,2),
+  dev VARCHAR(50), dev_k VARCHAR(8),
+  files JSONB,
+  created_at TIMESTAMP NOT NULL DEFAULT now(), updated_at TIMESTAMP NOT NULL DEFAULT now(),
+  created_by BIGINT, updated_by BIGINT, is_deleted SMALLINT DEFAULT 0,
+  CONSTRAINT uk_xsale_source_no UNIQUE (source_no)
+);
+CREATE INDEX idx_xsale_source_company ON biz_xsale_source (company_id);
+
+-- 集销认购单（MS）：钢厂预占额度 → 供应商 30min 内双向确认
+CREATE TABLE biz_xsale_subscribe (
+  id BIGSERIAL PRIMARY KEY,
+  subscribe_no VARCHAR(32) NOT NULL,        -- 演示单号 MS-MMDD-NNN
+  source_id BIGINT NOT NULL, source_no VARCHAR(32) NOT NULL,
+  buyer_company_id BIGINT NOT NULL, buyer_name VARCHAR(100) NOT NULL,
+  supplier_name VARCHAR(100) NOT NULL,      -- 冗余展示名（货源 owner）
+  qty INT NOT NULL,                         -- 湿吨
+  price NUMERIC(18,2) NOT NULL,
+  delivery VARCHAR(50), settle VARCHAR(50), addr VARCHAR(200),
+  state VARCHAR(16) NOT NULL DEFAULT 'pending',  -- pending/locked/timeout/rejected/released/fulfilled
+  deadline TIMESTAMP,                       -- 双向确认时限（pending 单生效）
+  reason VARCHAR(200), so_no VARCHAR(32),   -- 成交后回填生成的集销订单号
+  created_at TIMESTAMP NOT NULL DEFAULT now(), updated_at TIMESTAMP NOT NULL DEFAULT now(),
+  created_by BIGINT, is_deleted SMALLINT DEFAULT 0,
+  CONSTRAINT uk_xsale_sub_no UNIQUE (subscribe_no)
+);
+CREATE INDEX idx_xsale_sub_source ON biz_xsale_subscribe (source_id);
+CREATE INDEX idx_xsale_sub_buyer ON biz_xsale_subscribe (buyer_company_id);
+CREATE INDEX idx_xsale_sub_state ON biz_xsale_subscribe (state, deadline);
+
+-- 集销订单（SO）：认购确认成交自动生成的正式单据，独立生命周期
+CREATE TABLE biz_xsale_order (
+  id BIGSERIAL PRIMARY KEY,
+  order_no VARCHAR(32) NOT NULL,            -- 演示单号 SO-MMDD-NNN
+  subscribe_no VARCHAR(32) NOT NULL,        -- 来源认购单
+  source_id BIGINT NOT NULL, source_no VARCHAR(32) NOT NULL,
+  buyer_company_id BIGINT NOT NULL, buyer_name VARCHAR(100) NOT NULL,
+  supplier_company_id BIGINT NOT NULL, supplier_name VARCHAR(100) NOT NULL,
+  name VARCHAR(100), port VARCHAR(50),      -- 品名（含产地）/ 港口快照
+  qty INT NOT NULL, price NUMERIC(18,2) NOT NULL, amount NUMERIC(18,2) NOT NULL,
+  delivery VARCHAR(50), settle VARCHAR(50), addr VARCHAR(200),
+  state VARCHAR(16) NOT NULL DEFAULT 'pending',   -- 待履约 pending → 履约中 doing → 已完成 done
+  created_at TIMESTAMP NOT NULL DEFAULT now(), updated_at TIMESTAMP NOT NULL DEFAULT now(),
+  created_by BIGINT, is_deleted SMALLINT DEFAULT 0,
+  CONSTRAINT uk_xsale_order_no UNIQUE (order_no)
+);
+CREATE INDEX idx_xsale_order_buyer ON biz_xsale_order (buyer_company_id);
+CREATE INDEX idx_xsale_order_supplier ON biz_xsale_order (supplier_company_id);
+
+-- 集销动态流（页面时间轴，取最新 20 条）
+CREATE TABLE biz_xsale_feed (
+  id BIGSERIAL PRIMARY KEY,
+  content VARCHAR(200) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  created_by BIGINT,
+  is_deleted SMALLINT DEFAULT 0
+);

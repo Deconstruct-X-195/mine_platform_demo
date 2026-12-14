@@ -1,28 +1,24 @@
-"""交割结算与归档（PRD 4.9/T17-T19）：质检录入、结算生成与双向确认、付款登记、完成归档。
+"""到货质检与订单完成归档（PRD 4.9 部分保留）：质检录入、订单完成确认、归档导出。
 
-核心规则：
-- 质检拒收（REJECT）不允许生成正常结算单，走退货说明文本。
-- 结算金额只能由服务端 Decimal 计算：（单价+质量调价元/湿吨）×结算数量 − 扣款，quantize(0.01)。
-- 双方确认后结算冻结，后续调整需新增结算单并备注。
-- 归档三条件：全部运单已签收 + 结算已完成 + 无未关闭预警。
+平台定位撮合与订单形成（2026-12-12）：结算与付款由供需双方线下完成，平台不提供
+结算单据流程，原 T17-T19 结算生成/双向确认/付款登记/结算查询接口已下线。
+- 订单完成确认：各钢厂成员与供应商各自确认「已完成提货验收及所有结算」；
+  全部确认齐备后订单自动完成并归档。
 """
 import io
 import json
 import zipfile
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 
 from flask import g, send_file
 
 from ..alerts import create_alert
 from ..common import (ApiError, decimal_field, doc_no, get_params, json_payload,
-                      ok, op_log, page_args, page_data, parse_date, require_fields,
-                      send_msg)
+                      ok, op_log, require_fields, send_msg)
 from ..db import execute, q1, qall
-from ..security import ROLE_STEEL, ROLE_SUPPLIER, auth_required, plat_required, roles_required
+from ..security import ROLE_STEEL, auth_required, plat_required, roles_required
 from ..state_machine import add_node, transition
 from . import bp
-
-TWO = Decimal('0.01')
 
 
 def _order_of(oid):
@@ -46,20 +42,6 @@ def _order_visible(order):
             """, (order['id'], cid)) is not None
     if not buyer_ok and order['supplier_id'] != cid:
         raise ApiError(40301, '无权限访问该订单')
-
-
-def _settlement_view(sid):
-    row = q1(g.conn, """
-        SELECT s.*, o.order_no AS "orderNo", o.buyer_id AS "buyerId", o.supplier_id AS "supplierId",
-               v.variety_name AS "varietyName"
-        FROM biz_settlement s
-        JOIN biz_order o ON o.id = s.order_id
-        LEFT JOIN base_variety v ON v.id = o.variety_id
-        WHERE s.id=%s AND s.is_deleted=0
-    """, (sid,))
-    if not row:
-        raise ApiError(40401, '结算单不存在')
-    return row
 
 
 # ---------------- 质检录入（FR-09-02） ----------------
@@ -120,129 +102,10 @@ def list_quality_checks(oid):
     return ok({'list': json_payload(rows)})
 
 
-# ---------------- 结算生成（FR-09-03） ----------------
-
-@bp.post('/orders/<int:oid>/settlements')
-@roles_required(ROLE_STEEL)
-def create_settlement(oid):
-    order = _order_of(oid)
-    _order_visible(order)
-    if order['status'] != 'PERFORMING':
-        raise ApiError(40901, '订单当前状态为 %s，不能生成结算单' % order['status'])
-    last_check = q1(g.conn, """
-        SELECT conclusion, arrived_qty FROM biz_quality_check
-        WHERE order_id=%s AND is_deleted=0 ORDER BY id DESC LIMIT 1
-    """, (oid,))
-    if last_check and last_check['conclusion'] == 'REJECT':
-        raise ApiError(40901, '质检结论为拒收，不允许生成正常结算单')
-    p = get_params()
-    # 结算数量默认实收（最近一次质检到货量），可调但须 >0
-    default_qty = (last_check['arrived_qty'] if last_check and last_check['conclusion'] == 'ACCEPT'
-                   else order['quantity'])
-    settle_qty = decimal_field(p, 'settleQty', required=False) or default_qty
-    adjust = decimal_field(p, 'adjustAmount', positive=False, required=False) or Decimal('0')
-    deduct = decimal_field(p, 'deductAmount', positive=False, required=False) or Decimal('0')
-    if deduct < 0:
-        raise ApiError(40001, 'deductAmount 不能为负')
-    # 金额只能由系统计算（PRD 4.9）：（单价+调价）×数量 − 扣款
-    total = ((order['unit_price'] + adjust) * settle_qty - deduct).quantize(TWO, rounding=ROUND_HALF_UP)
-    settle_no = doc_no(g.conn, 'JS')
-    sid = execute(g.conn, """
-        INSERT INTO biz_settlement (settle_no, order_id, settle_qty, unit_price, adjust_amount,
-                                    deduct_amount, total_amount, settle_desc, created_by)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
-    """, (settle_no, oid, settle_qty, order['unit_price'], adjust, deduct, total,
-          p.get('settleDesc'), g.ctx.user['id']), returning_id=True)
-    add_node(g.conn, g.ctx, 'SETTLEMENT', sid, 'SETTLE_CREATED',
-             remark='结算金额 %s' % total)
-    op_log(g.conn, g.ctx, 'biz_settlement', sid, 'CREATE', None,
-           {'settleNo': settle_no, 'totalAmount': str(total)})
-    send_msg(g.conn, order['supplier_id'], '结算单待确认',
-             '订单 %s 已生成结算单 %s，金额 %s 元，请确认' % (order['order_no'], settle_no, total),
-             'SETTLEMENT', sid, need_action=True)
-    return ok(_settlement_view(sid))
-
-
-# ---------------- 双向确认（FR-09-04） ----------------
-
-@bp.put('/settlements/<int:sid>/confirm')
-@auth_required
-def confirm_settlement(sid):
-    s = _settlement_view(sid)
-    is_buyer = g.ctx.company and g.ctx.company['id'] == s['buyerId']
-    is_supplier = g.ctx.company and g.ctx.company['id'] == s['supplierId']
-    # 归集订单（buyer_id 为空）：任一参与钢厂成员行使需方确认权
-    if not is_buyer and g.ctx.company:
-        is_buyer = q1(g.conn, "SELECT 1 FROM biz_order_member WHERE order_id=%s AND company_id=%s "
-                              "AND is_deleted=0", (s['order_id'], g.ctx.company['id'])) is not None
-    if not g.ctx.is_plat and not (is_buyer or is_supplier):
-        raise ApiError(40301, '无权限确认该结算单')
-    if s['status'] == 'PENDING_CONFIRM_SUPPLIER':
-        if not (is_supplier or g.ctx.is_plat):
-            raise ApiError(40901, '当前等待供应商确认')
-        transition(g.conn, g.ctx, 'biz_settlement', '结算单', 'biz_settlement', sid,
-                   'PENDING_CONFIRM_BUYER')
-        execute(g.conn, "UPDATE biz_settlement SET supplier_confirm_at=now() WHERE id=%s", (sid,))
-        add_node(g.conn, g.ctx, 'SETTLEMENT', sid, 'SETTLE_SUPPLIER_CONFIRMED')
-        send_msg(g.conn, s['buyerId'], '结算单待确认', '结算单 %s 供应商已确认，请需方确认' % s['settle_no'],
-                 'SETTLEMENT', sid, need_action=True)
-    elif s['status'] == 'PENDING_CONFIRM_BUYER':
-        if not (is_buyer or g.ctx.is_plat):
-            raise ApiError(40901, '当前等待需方确认')
-        transition(g.conn, g.ctx, 'biz_settlement', '结算单', 'biz_settlement', sid, 'CONFIRMED')
-        execute(g.conn, "UPDATE biz_settlement SET buyer_confirm_at=now() WHERE id=%s", (sid,))
-        add_node(g.conn, g.ctx, 'SETTLEMENT', sid, 'SETTLE_BUYER_CONFIRMED')
-        send_msg(g.conn, s['supplierId'], '结算单已确认', '结算单 %s 双方确认完成，已冻结' % s['settle_no'],
-                 'SETTLEMENT', sid)
-    else:
-        raise ApiError(40901, '结算单当前状态为 %s，禁止确认' % s['status'])
-    return ok(_settlement_view(sid))
-
-
-# ---------------- 付款登记（FR-09-05） ----------------
-
-@bp.post('/settlements/<int:sid>/payments')
-@roles_required(ROLE_STEEL)
-def register_payment(sid):
-    s = _settlement_view(sid)
-    pay_ok = g.ctx.is_plat or (g.ctx.company and (
-        g.ctx.company['id'] == s['buyerId']
-        # 归集订单（buyer_id 为空）：任一参与钢厂成员行使付款权
-        or (not s['buyerId'] and q1(g.conn, "SELECT 1 FROM biz_order_member WHERE order_id=%s "
-                                           "AND company_id=%s AND is_deleted=0",
-                                    (s['order_id'], g.ctx.company['id'])) is not None)))
-    if not pay_ok:
-        raise ApiError(40301, '仅需方可登记付款')
-    if s['status'] not in ('CONFIRMED', 'COMPLETED'):
-        raise ApiError(40901, '结算单当前状态为 %s，须双方确认后方可登记付款' % s['status'])
-    p = get_params()
-    require_fields(p, 'amount', 'payDate')
-    amount = decimal_field(p, 'amount')
-    pay_date = parse_date(p, 'payDate')
-    payment_no = doc_no(g.conn, 'FK')  # TODO(PRD待确认): 付款单前缀未在 PRD 3.3 定义，最小实现 FK
-    # 付款人记录实际付款企业：普通订单为买方；归集订单（buyer_id 为空）为操作的成员钢厂
-    payer_id = g.ctx.company['id'] if g.ctx.company else s['buyerId']
-    pid = execute(g.conn, """
-        INSERT INTO biz_payment (payment_no, settlement_id, payer_id, amount, pay_date,
-                                 pay_desc, file_url, created_by)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
-    """, (payment_no, sid, payer_id, amount, pay_date, p.get('payDesc'),
-          p.get('fileId'), g.ctx.user['id']), returning_id=True)
-    if s['status'] == 'CONFIRMED':
-        transition(g.conn, g.ctx, 'biz_settlement', '结算单', 'biz_settlement', sid, 'COMPLETED')
-    add_node(g.conn, g.ctx, 'SETTLEMENT', sid, 'SETTLE_PAID',
-             remark='付款 %s，金额 %s' % (payment_no, amount))
-    op_log(g.conn, g.ctx, 'biz_payment', pid, 'CREATE', None,
-           {'paymentNo': payment_no, 'amount': str(amount)})
-    send_msg(g.conn, s['supplierId'], '付款已登记',
-             '结算单 %s 已登记付款 %s，金额 %s 元' % (s['settle_no'], payment_no, amount),
-             'SETTLEMENT', sid)
-    return ok({'id': pid, 'paymentNo': payment_no})
-
-
 # ---------------- 订单完成确认与归档（FR-09-06） ----------------
-# 平台定位为归集/撮合/物流协同：合同签订与付款结算由供需双方线下完成，平台不登记付款。
-# 订单完成确认（新流程）：各钢厂成员与供应商各自确认「已完成提货验收及所有结算」；
+# 平台定位撮合与订单形成（2026-12-12）：合同签订与付款结算由供需双方线下完成，
+# 平台不做结算与合同核验，结算/付款接口已下线。
+# 订单完成确认：各钢厂成员与供应商各自确认「已完成提货验收及所有结算」；
 # 全部确认齐备后订单自动完成并归档（前端确认入口以物流服务推送过轨迹为前置）。
 
 
@@ -416,56 +279,3 @@ def export_archive(oid):
     buf.seek(0)
     return send_file(buf, mimetype='application/zip', as_attachment=True,
                      download_name='archive-%s.zip' % order['order_no'])
-
-
-# ---------------- 结算查询 ----------------
-
-@bp.get('/settlements')
-@auth_required
-def list_settlements():
-    p = get_params()
-    page, size = page_args(p)
-    where = ['s.is_deleted=0']
-    args = []
-    if not g.ctx.is_plat:
-        if not g.ctx.company:
-            return ok(page_data([], 0, page, size))
-        # 归集订单（buyer_id 为空）的参与钢厂同样可见
-        where.append("""(o.buyer_id=%s OR o.supplier_id=%s
-            OR o.id IN (SELECT order_id FROM biz_order_member WHERE company_id=%s AND is_deleted=0))""")
-        args += [g.ctx.company['id'], g.ctx.company['id'], g.ctx.company['id']]
-    if p.get('status'):
-        where.append('s.status=%s')
-        args.append(p['status'])
-    if p.get('orderId'):
-        where.append('s.order_id=%s')
-        args.append(p['orderId'])
-    w = ' AND '.join(where)
-    total = q1(g.conn, "SELECT count(*) AS c FROM biz_settlement s JOIN biz_order o ON o.id=s.order_id WHERE " + w, args)['c']
-    rows = qall(g.conn, """
-        SELECT s.id, s.settle_no AS "settleNo", s.order_id AS "orderId", o.order_no AS "orderNo",
-               s.settle_qty AS "settleQty", s.unit_price AS "unitPrice",
-               s.adjust_amount AS "adjustAmount", s.deduct_amount AS "deductAmount",
-               s.total_amount AS "totalAmount", s.status,
-               s.supplier_confirm_at AS "supplierConfirmAt", s.buyer_confirm_at AS "buyerConfirmAt",
-               s.created_at AS "createdAt"
-        FROM biz_settlement s JOIN biz_order o ON o.id=s.order_id
-        WHERE """ + w + " ORDER BY s.id DESC LIMIT %s OFFSET %s",
-        args + [size, (page - 1) * size])
-    return ok(page_data(rows, total, page, size))
-
-
-@bp.get('/settlements/<int:sid>')
-@auth_required
-def settlement_detail(sid):
-    s = _settlement_view(sid)
-    _order_visible(_order_of(s['order_id']))
-    payments = qall(g.conn, """
-        SELECT id, payment_no AS "paymentNo", settlement_id AS "settlementId", amount,
-               pay_date AS "payDate", pay_desc AS "payDesc", file_url AS "fileUrl",
-               created_at AS "createdAt"
-        FROM biz_payment WHERE settlement_id=%s AND is_deleted=0 ORDER BY id
-    """, (sid,))
-    data = json_payload(s)
-    data['payments'] = json_payload(payments)
-    return ok(data)

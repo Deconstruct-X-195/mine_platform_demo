@@ -357,9 +357,10 @@
     page.appendChild(UI.h('div', { class: 'card' },
       UI.h('div', { class: 'toolbar' },
         UI.h('h3', { style: 'margin:0;border:none;padding:0' }, '收到的询价'),
-        UI.h('div', { class: 'spacer' }),
-        tabSel,
-        UI.h('span', { class: 'hint' }, '密封报价：揭示前任何人（含平台）都看不到他人价格'))));
+        /* 状态筛选居右，密封报价说明置于其下方 */
+        UI.h('div', { style: 'margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:4px' },
+          tabSel,
+          UI.h('span', { class: 'hint' }, '密封报价：揭示前任何人（含平台）都看不到他人价格')))));
     page.appendChild(listCard);
     listCard.appendChild(listBox);    // 定高列表区：纵向超出滚动，横向滚动条固定在分页行上方
     listCard.appendChild(pagerBox);   // 分页条固定在面板右下角

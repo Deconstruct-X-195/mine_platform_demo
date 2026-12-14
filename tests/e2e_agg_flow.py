@@ -21,12 +21,11 @@ import sys
 from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_helpers import (ADMIN, BASE, PASS, PG_DSN, Client, check, summary)
+from e2e_helpers import (ADMIN, BASE, PASS, PG_DSN, Client, check, summary,
+                         discover_accounts)
 
 PDF = b'%PDF-1.4\nE2E test file\n%%EOF'
-STEEL = '13800000001'    # 示范钢铁（钢厂一）
-SUP1 = '13800000002'     # 示范矿产（供应商一）
-SUP2 = '13800000003'     # 示范矿业（供应商二）
+STEEL = '13800000001'    # 钢厂一（基线账号；缺失时前置断言给出清晰提示）
 
 _results = []
 
@@ -42,6 +41,51 @@ def pg1(sql, args=None):
 def rec(name, ok, detail=''):
     check(name, ok, detail)
     _results.append((name, ok))
+
+
+def company_id_of(username):
+    """登录账号 → 企业 id（自适应环境，兼容非 seed 基线库）。"""
+    return pg1("SELECT company_id FROM sys_user WHERE username=%s AND is_deleted=0",
+               (username,))['company_id']
+
+
+def ensure_supplier_accounts():
+    """邀请前置：自适应获取两家可登录的已准入供应商账号。
+
+    逐个尝试验证库内供应商账号登录（过滤历史测试注册的残留账号），
+    凑不足 2 家时经注册链路补位并平台准入（密码统一 new123456）。
+    返回 [(username, password), ...] 供报价环节登录。"""
+    usable = []
+    for u in discover_accounts()['suppliers']:
+        if len(usable) >= 2:
+            break
+        try:
+            login(u, PASS)
+            usable.append((u, PASS))
+        except AssertionError:
+            continue   # 残留账号（密码非基线口径），跳过
+    if len(usable) >= 2:
+        return usable
+    plat = login(*ADMIN)
+    tag = datetime.now().strftime('%H%M%S')
+    anon = Client()
+    lic = anon.s.post(BASE + '/auth/license',
+                      files={'file': ('license-aggsup-%s.pdf' % tag, PDF, 'application/pdf')},
+                      timeout=15).json()['data']['fileId']
+    for i in range(2 - len(usable)):
+        u = '138%02d%06d' % ((datetime.now().second + i) % 100, datetime.now().microsecond)
+        reg = {'companyName': 'E2E补位供应商%s%d' % (tag, i),
+               'creditCode': '91340100MA2T%05dX' % (datetime.now().second * 1000
+                                                    + datetime.now().microsecond // 1000 + i),
+               'companyTypes': 'SUPPLIER', 'province': '河北省', 'city': '唐山市',
+               'contactName': '补位联系人', 'contactPhone': u,
+               'username': u, 'password': 'new123456', 'legalPerson': 'E2E 补位法人',
+               'licenseFileId': lic}
+        cid = anon.post('/auth/register', reg)['companyId']
+        plat.put('/admin/companies/%s/audit' % cid, {'approve': 'true', 'remark': 'E2E 补位准入'})
+        usable.append((u, 'new123456'))
+    assert len(usable) >= 2, '供应商账号补位失败'
+    return usable[:2]
 
 
 def login(user, pwd=PASS):
@@ -60,8 +104,15 @@ def demand_item(item_id):
 def run():
     plat = login(*ADMIN)
     steel = login(STEEL)
-    sup1 = login(SUP1)
-    sup2 = login(SUP2)
+    # 邀请前置：供应商账号自适应发现（不足 2 家自动补位注册并准入），不再依赖固定演示账号
+    sup_accts = ensure_supplier_accounts()
+    sup1 = login(*sup_accts[0])
+    sup2 = login(*sup_accts[1])
+    # 企业 id/名称自适应（原断言硬编码 seed 基线 id 1/2/3 与「示范钢铁」名，非基线库会误报）
+    cid_steel = company_id_of(STEEL)
+    cid_sup1 = company_id_of(sup_accts[0][0])
+    cid_sup2 = company_id_of(sup_accts[1][0])
+    steel_name = pg1("SELECT company_name FROM ent_company WHERE id=%s", (cid_steel,))['company_name']
     now = datetime.now()
 
     # ---------- 准备数据：注册第二钢厂 + 两钢厂各建一条同品种同品位需求并提交 ----------
@@ -170,13 +221,18 @@ def run():
     rec('异常-至少邀请一家供应商(40001)', code == 40001, '%s %s' % (code, msg))
     http, code, msg = plat.try_code('POST', '/admin/quote-inquiries', {
         'aggOrderId': agg_id, 'arriveDate': arrive2, 'minResponse': 11,
-        'inviteSupplierIds': [2, 3]})
+        'inviteSupplierIds': [cid_sup1, cid_sup2]})
     rec('异常-最少响应家数越界(40001)', code == 40001, '%s %s' % (code, msg))
+    http, code, msg = plat.try_code('POST', '/admin/quote-inquiries', {
+        'aggOrderId': agg_id, 'arriveDate': arrive2, 'minResponse': 1,
+        'inviteSupplierIds': [cid_sup1, 999999999]})
+    rec('异常-邀请未准入供应商(40001)', code == 40001 and '不存在或未准入' in (msg or ''),
+        '%s %s' % (code, msg))
 
     # ---------- 节点B 平台代发询价 ----------
     batch = plat.post('/admin/quote-inquiries', {
         'aggOrderId': agg_id, 'arriveDate': arrive2,
-        'minResponse': 1, 'inviteSupplierIds': [2, 3],
+        'minResponse': 1, 'inviteSupplierIds': [cid_sup1, cid_sup2],
         'remark': 'E2E 归集端到端询价'})
     batch_no, iid = batch['batchNo'], batch['inquiryId']
     rec('B1 归集询价发出', bool(batch_no and iid),
@@ -228,7 +284,7 @@ def run():
     rec('C3 询价转 QUOTING', st == 'QUOTING', st)
 
     # 密封期：供方查看自己报价可见，平台汇总接口随时可看（运营是汇总方）
-    myq = sup1.get('/quotes/%s' % _quote_id(iid, 2))
+    myq = sup1.get('/quotes/%s' % _quote_id(iid, cid_sup1))
     rec('C4 密封报价可自查', myq and myq['price'] is not None, str(myq and myq['price']))
 
     # ---------- 节点D 平台汇总返回钢厂 ----------
@@ -248,7 +304,7 @@ def run():
         'shareQty=%s' % det.get('shareQty'))
     # 钢厂份额 = 本钢厂在归集订单中的需求量（钢厂一 5000 吨，非归集总量）
     my_qty = float(it_a['quantity'] - it_a['inquired_qty']) \
-        if it_a['company_id'] == 1 else float(it_b['quantity'] - it_b['inquired_qty'])
+        if it_a['company_id'] == cid_steel else float(it_b['quantity'] - it_b['inquired_qty'])
     rec('E2 钢厂份额=本钢厂需求份额', det.get('shareQty') is not None
         and abs(float(det['shareQty']) - my_qty) < 0.001,
         'shareQty=%s vs 本钢厂 %s' % (det.get('shareQty'), my_qty))
@@ -264,13 +320,13 @@ def run():
     steel.post('/inquiries/%s/feedback' % iid, {'decision': 'ACCEPTED'})
     fb = pg1("""
         SELECT decision FROM biz_agg_inquiry_feedback
-        WHERE inquiry_id=%s AND company_id=1
-        """, (iid,))
+        WHERE inquiry_id=%s AND company_id=%s
+        """, (iid, cid_steel))
     rec('E5 钢厂反馈-认可', fb and fb['decision'] == 'ACCEPTED')
     plat_msg = pg1("""
         SELECT count(*) AS c FROM sys_message
-        WHERE title='钢厂对归集询价反馈' AND content LIKE '%%示范钢铁%%认可%%'
-        """, )['c']
+        WHERE title='钢厂对归集询价反馈' AND content LIKE %s
+        """, ('%' + steel_name + '%认可%',))['c']
     rec('E6 反馈推送运营端', plat_msg >= 1, '消息 %d 条' % plat_msg)
 
     # 重复反馈幂等（ON CONFLICT 更新）
@@ -292,7 +348,7 @@ def run():
     # ---------- 节点F 运营处理反馈：重新发起询价 ----------
     batch2 = plat.post('/admin/quote-inquiries', {
         'aggOrderId': agg_id, 'arriveDate': arrive2,
-        'minResponse': 1, 'inviteSupplierIds': [2],
+        'minResponse': 1, 'inviteSupplierIds': [cid_sup1],
         'remark': 'E2E 重新发起询价'})
     iid2 = batch2['inquiryId']
     old = pg1("SELECT status FROM biz_inquiry WHERE id=%s", (iid,))['status']
